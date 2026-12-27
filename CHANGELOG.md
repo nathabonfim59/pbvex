@@ -11,11 +11,14 @@ entries are intentionally not duplicated in this changelog.
 - `ctx.db.query(table).fullTableScan()` works. It was typed and documented,
   but calling it failed because the server had no such method.
 - `div` in a filter always divides in floating point. Whole numbers were
-  divided as integers, so `q.div(q.field('n'), 2)` was 2 for 5. `mod` had the
-  same fault for negative whole numbers.
+  divided as integers, so `q.div(q.field('n'), 2)` was 2 for 5. `mod` gives
+  what `%` gives in JavaScript, also for negative numbers with a fraction.
 - A path under `/api/pbvex` that belongs to the platform but has no route, such
   as `GET /api/pbvex/call` or a public file URL without `/blob.bin`, answers
   404 with an error body. It answered an empty 200.
+- Live queries work from a page at another address than the server. The client
+  sends `Cache-Control`, which the CORS answer didn't allow, so browsers
+  refused the request.
 
 ## 0.7.1 - 2026-10-03
 
