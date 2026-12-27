@@ -10,6 +10,9 @@ entries are intentionally not duplicated in this changelog.
 
 - `ctx.db.query(table).fullTableScan()` works. It was typed and documented,
   but calling it failed because the server had no such method.
+- `div` in a filter always divides in floating point. Whole numbers were
+  divided as integers, so `q.div(q.field('n'), 2)` was 2 for 5. `mod` had the
+  same fault for negative whole numbers.
 
 ## 0.7.1 - 2026-10-03
 

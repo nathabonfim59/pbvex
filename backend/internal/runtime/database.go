@@ -1776,7 +1776,7 @@ func (d *database) sqlExpression(table string, e *expression) (string, dbx.Param
 				}
 				// SQLite's % truncates to integers. The protocol's remainder is
 				// floating-point, so compile the mathematical definition instead.
-				return "((" + a + ") - ((" + b + ") * floor((" + a + ") / (" + b + "))))", nil
+				return "((" + a + ") - ((" + b + ") * floor(" + realQuotient(a, b) + ")))", nil
 			}
 			return "", fmt.Errorf("invalid filter expression")
 		}
@@ -1802,10 +1802,20 @@ func (d *database) sqlExpression(table string, e *expression) (string, dbx.Param
 		if err != nil {
 			return "", err
 		}
+		if x.op == "div" {
+			return realQuotient(a, b), nil
+		}
 		return "((" + a + ") " + op + " (" + b + "))", nil
 	}
 	s, err := build(e)
 	return s, params, err
+}
+
+// realQuotient divides as the protocol does, in floating point. SQLite's /
+// truncates when both operands are integers, and whole numbers are integers
+// both in json_extract results and in bound parameters.
+func realQuotient(a, b string) string {
+	return "(CAST((" + a + ") AS REAL) / (" + b + "))"
 }
 
 type comparisonPlan struct {

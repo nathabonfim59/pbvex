@@ -107,3 +107,28 @@ func TestFullTableScanAndIndexExcludeEachOther(t *testing.T) {
 		}
 	}
 }
+
+func TestFilterDivisionIsFloatingPoint(t *testing.T) {
+	for _, tc := range []struct {
+		name, expression string
+		want             []float64
+	}{
+		{"field by literal", `q.eq(q.div(q.field("n"), 2), 2.5)`, []float64{5}},
+		{"field by explicit literal", `q.eq(q.div(q.field("n"), q.literal(2)), 0.5)`, []float64{1}},
+		{"literal by literal", `q.eq(q.div(q.literal(5), q.literal(2)), q.add(q.literal(2), q.literal(0.5)))`, []float64{-7, 1, 5, 7.5}},
+		{"sum by literal", `q.eq(q.div(q.add(q.field("n"), q.field("n")), 4), 2.5)`, []float64{5}},
+		{"comparison", `q.gt(q.div(q.field("n"), 2), 2)`, []float64{5, 7.5}},
+		{"negative", `q.eq(q.div(q.field("n"), 2), -3.5)`, []float64{-7}},
+		{"remainder", `q.eq(q.mod(q.field("n"), 2), 1)`, []float64{-7, 1, 5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := queryResult(t, `ctx.db.query("numbers").filter(q => `+tc.expression+`).collect()`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got %v want %v", got, tc.want)
+			}
+		})
+	}
+}
