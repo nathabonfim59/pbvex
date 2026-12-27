@@ -185,6 +185,20 @@ func TestPlatformRouteMatrixKeepsStorageRealtimeCallAndAdminDistinct(t *testing.
 		{http.MethodPost, "/api/pbvex/storage/upload/tampered", []byte("x"), http.StatusUnauthorized},
 		{http.MethodGet, "/api/pbvex/storage/not-a-storage-id", nil, http.StatusNotFound},
 		{http.MethodHead, "/api/pbvex/storage/not-a-storage-id", nil, http.StatusNotFound},
+		{http.MethodGet, "/api/pbvex/storage/public/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/blob.bin", nil, http.StatusNotFound},
+		{http.MethodHead, "/api/pbvex/storage/public/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/blob.bin", nil, http.StatusNotFound},
+		{http.MethodGet, "/api/pbvex/storage/public/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", nil, http.StatusNotFound},
+		{http.MethodGet, "/api/pbvex/storage/public/unknown", nil, http.StatusNotFound},
+		{http.MethodGet, "/api/pbvex/storage", nil, http.StatusNotFound},
+		{http.MethodGet, "/api/pbvex/storage/upload/token", nil, http.StatusNotFound},
+		{http.MethodDelete, "/api/pbvex/storage/not-a-storage-id", nil, http.StatusNotFound},
+		{http.MethodGet, "/api/pbvex/call", nil, http.StatusNotFound},
+		{http.MethodHead, "/api/pbvex/call", nil, http.StatusNotFound},
+		{http.MethodPut, "/api/pbvex/call", []byte(`{}`), http.StatusNotFound},
+		{http.MethodGet, "/api/pbvex/call/more", nil, http.StatusNotFound},
+		{http.MethodGet, "/api/pbvex/realtime/session", nil, http.StatusNotFound},
+		{http.MethodGet, "/api/pbvex/deployments/unknown", nil, http.StatusNotFound},
+		{http.MethodGet, "/api/pbvex/admin", nil, http.StatusNotFound},
 		{http.MethodGet, "/api/pbvex/deployments", nil, http.StatusUnauthorized},
 		{http.MethodGet, "/api/pbvex/jobs", nil, http.StatusUnauthorized},
 		{http.MethodOptions, "/api/pbvex/call", nil, http.StatusNoContent},
@@ -202,6 +216,9 @@ func TestPlatformRouteMatrixKeepsStorageRealtimeCallAndAdminDistinct(t *testing.
 			mux.ServeHTTP(rr, req)
 			if rr.Code != tc.want {
 				t.Fatalf("status=%d want=%d body=%s", rr.Code, tc.want, rr.Body.String())
+			}
+			if tc.want == http.StatusNotFound && !strings.Contains(rr.Body.String(), `"code":"not_found"`) {
+				t.Fatalf("missing error envelope: %q", rr.Body.String())
 			}
 		})
 	}

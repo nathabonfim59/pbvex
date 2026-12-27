@@ -13,6 +13,9 @@ entries are intentionally not duplicated in this changelog.
 - `div` in a filter always divides in floating point. Whole numbers were
   divided as integers, so `q.div(q.field('n'), 2)` was 2 for 5. `mod` had the
   same fault for negative whole numbers.
+- A path under `/api/pbvex` that belongs to the platform but has no route, such
+  as `GET /api/pbvex/call` or a public file URL without `/blob.bin`, answers
+  404 with an error body. It answered an empty 200.
 
 ## 0.7.1 - 2026-10-03
 
