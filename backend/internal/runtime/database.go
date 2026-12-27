@@ -1776,7 +1776,7 @@ func (d *database) sqlExpression(table string, e *expression) (string, dbx.Param
 				}
 				// SQLite's % truncates to integers. The protocol's remainder is
 				// floating-point, so compile the mathematical definition instead.
-				return "((" + a + ") - ((" + b + ") * floor(" + realQuotient(a, b) + ")))", nil
+				return "((" + a + ") - ((" + b + ") * CAST(" + realQuotient(a, b) + " AS INTEGER)))", nil
 			}
 			return "", fmt.Errorf("invalid filter expression")
 		}
