@@ -44,7 +44,7 @@ func DefaultCORSConfig() CORSConfig {
 	return CORSConfig{
 		AllowedOrigins:   []string{"*"},
 		AllowedMethods:   []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Content-Type", "X-Request-Id", "Authorization"},
+		AllowedHeaders:   []string{"Content-Type", "X-Request-Id", "Authorization", "Cache-Control"},
 		AllowCredentials: false,
 		MaxAgeSeconds:    86400,
 	}
@@ -492,8 +492,10 @@ func handleHTTPAction(service *deploy.Service, storageBasePath string, cors CORS
 		if !strings.HasPrefix(path, "/") {
 			path = "/" + path
 		}
+		// Platform routes are more specific than this catch-all, so a reserved
+		// path only gets here when no platform route has it or its method.
 		if IsReservedPlatformPath(e.Request.URL.Path, storageBasePath) {
-			return e.Next()
+			return protocolError(e, http.StatusNotFound, deploy.ErrorCodeNotFound, "Not found.", nil)
 		}
 
 		requestID := requestIDFor(e)

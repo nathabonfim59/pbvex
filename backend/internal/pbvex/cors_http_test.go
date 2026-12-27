@@ -92,6 +92,10 @@ func TestCORSPreflightOnlyEchoesConfiguredMethods(t *testing.T) {
 	if !strings.Contains(acah, "Content-Type") {
 		t.Fatalf("ACAH must include configured AllowedHeaders, got %q", acah)
 	}
+	// The client's live queries send it, so browsers ask for it.
+	if !strings.Contains(acah, "Cache-Control") {
+		t.Fatalf("ACAH must include Cache-Control, got %q", acah)
+	}
 }
 
 func setupCORSTestAppWithConfig(t *testing.T, corsCfg api.CORSConfig) (*deploy.Service, http.Handler) {
