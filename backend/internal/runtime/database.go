@@ -125,6 +125,7 @@ type expressionInfo struct {
 	field     string
 }
 type queryBuilder struct {
+	fullScan    bool
 	db          *database
 	table       string
 	predicate   *expression
@@ -702,6 +703,7 @@ func (d *database) newQuery(q *queryBuilder) goja.Value {
 	o := d.vm.NewObject()
 	o.Set("filter", func(c goja.FunctionCall) goja.Value { return d.queryFilter(q, c) })
 	o.Set("withIndex", func(c goja.FunctionCall) goja.Value { return d.queryIndex(q, c) })
+	o.Set("fullTableScan", func(c goja.FunctionCall) goja.Value { return d.queryFullScan(q, c) })
 	o.Set("order", func(c goja.FunctionCall) goja.Value { return d.queryOrder(q, c) })
 	o.Set("collect", func(c goja.FunctionCall) goja.Value {
 		if len(c.Arguments) != 0 {
@@ -837,12 +839,32 @@ func (d *database) expr(op string, c goja.FunctionCall) goja.Value {
 	}
 	return d.vm.ToValue(e)
 }
+
+// queryFullScan states that a query reads the whole table on purpose. That is
+// what a query without an index does anyway, so it only rules out an index.
+func (d *database) queryFullScan(q *queryBuilder, c goja.FunctionCall) goja.Value {
+	if len(c.Arguments) != 0 {
+		d.jsError(fmt.Errorf("fullTableScan takes no arguments"))
+	}
+	if q.index != "" {
+		d.jsError(fmt.Errorf("fullTableScan cannot be combined with withIndex"))
+	}
+	if q.fullScan {
+		d.jsError(fmt.Errorf("fullTableScan already selected"))
+	}
+	n := cloneQ(q)
+	n.fullScan = true
+	return d.newQuery(n)
+}
 func (d *database) queryIndex(q *queryBuilder, c goja.FunctionCall) goja.Value {
 	if len(c.Arguments) != 1 && len(c.Arguments) != 2 {
 		d.jsError(fmt.Errorf("withIndex requires a name and optional callback"))
 	}
 	if q.index != "" {
 		d.jsError(fmt.Errorf("index already selected"))
+	}
+	if q.fullScan {
+		d.jsError(fmt.Errorf("withIndex cannot be combined with fullTableScan"))
 	}
 	name, nameOK := jsString(c.Argument(0))
 	if !nameOK {

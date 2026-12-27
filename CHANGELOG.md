@@ -4,6 +4,13 @@ All notable PBVex changes are recorded here. PBVex uses Semantic Versioning.
 The PocketBase project has its own release history; inherited PocketBase
 entries are intentionally not duplicated in this changelog.
 
+## Unreleased
+
+### Fixed
+
+- `ctx.db.query(table).fullTableScan()` works. It was typed and documented,
+  but calling it failed because the server had no such method.
+
 ## 0.7.1 - 2026-10-03
 
 ### Fixed
