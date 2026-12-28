@@ -1,0 +1,741 @@
+/// The HTTP API.
+namespace pbvex
+
+const API: str = "/api/pbvex"
+priv const CORS_METHODS: str = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+priv const MAX_CHANGES: u64 = 256
+
+pub struct WebOptions {
+    /// Directory of the app's pages, or empty.
+    pub public_dir: str = ""
+    pub index_fallback: bool = true
+    /// Lets `pbvex dev` deploy without an administrator, or empty. Only for a server that listens on this machine alone.
+    pub dev_token: str = ""
+    /// Whether the dashboard is at `/_/`.
+    pub dashboard: bool = false
+    /// Proxies that are believed about who their client is.
+    pub trusted: Vec<IpRange> = []
+    pub about: About = About {}
+}
+
+/// Why a request fails, as a protocol error.
+struct ApiError { status: u16, code: str, message: str, detail: bool = false, data: Option<Json> = .None }
+
+priv fn reject<T>(status: u16, code: str, message: str) -> T fails { ApiError } { fail ApiError { status, code: code.clone(), message: message.clone() } }
+
+priv fn bad_ask<T>(message: str) -> T fails { ApiError } { reject(400, "bad_request", message)? }
+
+bundle Api = { Backend, Extra, Loaded, Live, Outbox, Popups, std.sys.Fs }
+
+/// Answers a request.
+pub fn respond(a: Ask, o: WebOptions, keys: KeyRing) -> Answer needs { Api } {
+    let out: Answer = if a.path == API || a.path.starts_with("$API/") {
+        match try protocol(a, o, keys) { .Ok(x) => x, .Err(e) => .Page(error_page(e, a.id)) }
+    } else if a.path == "/api" || a.path.starts_with("/api/") { platform(a, o) }
+    else if a.path == "/_" || a.path.starts_with("/_/") { .Page(if o.dashboard { dashboard_file(a) } else { account_file(a, o.public_dir) }) }
+    else if a.method == "GET" || a.method == "HEAD" { .Page(static_file(a, o.public_dir, o.index_fallback)) }
+    else { .Page(json_page(404, record_error(404, "The requested resource wasn't found.", Json.object()))) }
+    match out {
+        .Page(p) => {
+            // Every reply can be read from any origin. No cookies are involved, so this gives nothing away.
+            if a.path.starts_with("/api") {
+                p.add("Access-Control-Allow-Origin", "*")
+                p.add("Access-Control-Expose-Headers", "X-Request-Id")
+            }
+            if a.path.starts_with("$API/admin/") { p.add("Cache-Control", "no-store") }
+            p.add("X-Request-Id", a.id)
+            .Page(p)
+        },
+        .Events => .Events,
+    }
+}
+
+priv fn error_page(e: ApiError, id: str) -> HttpOut {
+    let body = problem(e.code, e.message, id, e.data)
+    if e.detail && e.code != "internal" { body.set("details", .Arr([Json.str("Request rejected.")])) }
+    json_page(e.status, body)
+}
+
+pub fn record_error(status: u16, message: str, data: Json) -> Json { Json.object().with("status", Json.int(status.to_i64())).with("message", Json.str(message)).with("data", data.clone()) }
+
+priv fn is_preflight(a: Ask) -> bool { a.method == "OPTIONS" && a.header("origin") != "" && a.header("access-control-request-method") != "" }
+
+priv fn preflight(a: Ask) -> HttpOut {
+    if a.method != "OPTIONS" || !is_preflight(a) { return empty_page(204) }
+    if !CORS_METHODS.contains(a.header("access-control-request-method")) { return empty_page(403) }
+    let out = empty_page(204)
+    out.add("Access-Control-Allow-Methods", CORS_METHODS)
+    out.add("Access-Control-Allow-Headers", "Content-Type, X-Request-Id, Authorization, Cache-Control")
+    out.add("Access-Control-Max-Age", "86400")
+    out
+}
+
+// --- accounts and the rest of /api ---
+
+priv fn platform(a: Ask, o: WebOptions) -> Answer needs { Api } {
+    if a.method == "OPTIONS" { return .Page(preflight(a)) }
+    if a.path == "/api/health" && (a.method == "GET" || a.method == "HEAD") {
+        return .Page(json_page(200, Json.object().with("message", Json.str("API is healthy.")).with("code", Json.int(200)).with("data", Json.object())))
+    }
+    if a.path == "/api/realtime" { return popup_stream(a, o) }
+    if a.path == "/api/oauth2-start" { return .Page(start_popup(a)) }
+    if a.path == "/api/oauth2-redirect" { return .Page(finish_popup(a)) }
+    if a.path == "/api/crons" || a.path.starts_with("/api/crons/") { return .Page(crons(a)) }
+    let parts = a.path.split("/")
+    if parts.len() >= 5 && parts[2] == "collections" {
+        // `/api/collections/{group}/{action}[/{id}]`
+        let id: str = if parts.len() == 6 { parts[5].clone() } else { "" }
+        let action = parts[4].clone()
+        let reads = action == "records" || action == "auth-methods"
+        if parts.len() <= 6 && (id == "" || action == "records" || action == "impersonate") && (reads || a.method == "POST") {
+            let body: Json = if a.body.len() == 0 { Json.object() } else { Json.parse_bytes(a.body) ?? Json.Null }
+            if !(body is .Obj(_)) { return .Page(json_page(400, record_error(400, "An error occurred while loading the submitted data.", Json.object()))) }
+            let mfa = first_of(a.query, "mfaId")
+            if mfa != "" { body.set("mfaId", Json.str(mfa)) }
+            let header = a.header("authorization")
+            let token: str = if lower(header).starts_with("bearer ") { header[7..header.len()].trim().clone() } else { header.trim().clone() }
+            let request = AuthRequest { group: parts[3].clone(), action: action.clone(), id: id.clone(), method: a.method.clone(), body, who: authenticate(header), token, address: client_address(a, o.trusted), crowd: stands_for_many(a, o.trusted) }
+            return match try account_request(request) {
+                .Ok((status, out)) => {
+                    if request.who.admin && a.method != "GET" { note_change(request.who.id, "account.$action", [("method", a.method.clone()), ("group", parts[3].clone()), ("account", id)]) }
+                    // Queries may have looked whether the account exists, and streams may have lost whom they belong to.
+                    if a.method == "DELETE" || action.starts_with("confirm-") || (a.method == "PATCH" && !(request.body.get("password") is .None && request.body.get("email") is .None)) { Signals.changed() }
+                    .Page(if out is .Null { empty_page(status) } else { json_page(status, out) })
+                },
+                .Err(e) => {
+                    let p = json_page(e.status, record_error(e.status, e.message, e.data))
+                    if e.retry > 0 { p.add("Retry-After", "${e.retry}") }
+                    .Page(p)
+                },
+            }
+        }
+    }
+    .Page(json_page(404, record_error(404, "The requested resource wasn't found.", Json.object())))
+}
+
+/// Lists the schedules of the active deployment, or adds the job of one of them right away.
+priv fn crons(a: Ask) -> HttpOut needs { Api } {
+    if !authenticate(a.header("authorization")).admin { return json_page(403, record_error(403, "The authorized record is not allowed to perform this action.", Json.object())) }
+    let id: str = if a.path.len() > 11 { a.path[11..a.path.len()].clone() } else { "" }
+    let list: Vec<Json> = []
+    let hit: Option<(str, str, str, Json)> = .None
+    if (active_id() ?? "") != "" {
+        let d = active_deployment() catch { _ => return json_page(500, record_error(500, "The schedules can't be read.", Json.object())) }
+        std.sync.Shared.with(d) { d =>
+            if d.manifest.json.get("cronJobs") is .Some(.Arr(jobs)) {
+                for j in jobs { list.push(Json.object().with("id", Json.str("pbvex:${j.text("name") ?? ""}")).with("expression", Json.str(j.text("schedule") ?? ""))) }
+            }
+            for c in d.manifest.crons { if "pbvex:${c.name}" == id { hit = .Some((d.id.clone(), d.hash.clone(), c.function.clone(), c.args.clone())) } }
+        }
+        std.sync.Shared.release(move d)
+    }
+    if a.method == "GET" && id == "" { return json_page(200, .Arr(list)) }
+    if a.method == "POST" && hit is .Some((deployment, hash, function, args)) {
+        let added: Option<str> = try add_job(deployment, hash, function, args, CRON_NAMESPACE, now_ms())
+        if added is .None { return json_page(500, record_error(500, "The job couldn't be added.", Json.object())) }
+        Signals.job_added()
+        return empty_page(204)
+    }
+    json_page(404, record_error(404, "Missing or invalid cron job", Json.object()))
+}
+
+/// The address that streams count for, or empty when it stands for many people.
+priv fn near(a: Ask, o: WebOptions) -> str needs { Peers, Logs } {
+    let address = client_address(a, o.trusted)
+    if stands_for_many(a, o.trusted) { "" } else { address }
+}
+
+priv const POPUP_LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+priv fn popup_stream(a: Ask, o: WebOptions) -> Answer needs { Popups, Peers, Logs, sql.Db, std.sys.Random } {
+    if a.method == "GET" {
+        let id = random_text(40, POPUP_LETTERS) ?? ""
+        let status: u16 = if id == "" { 503 } else { Popups.begin(a.conn, id, near(a, o)) }
+        if status == 200 { return .Events }
+        return .Page(json_page(status, record_error(status, "Too many connections.", Json.object())))
+    }
+    if a.method == "POST" {
+        let body = Json.parse_bytes(a.body) ?? Json.object()
+        let id = body.text("clientId") ?? ""
+        let url = body.text("url") ?? ""
+        if url != "" && !(leads_to_provider(url) ?? false) { return .Page(json_page(400, record_error(400, "The address is not one of a site to sign in with.", Json.object()))) }
+        if Popups.listen(id, strings(body, "subscriptions").contains("@oauth2")) {
+            if url == "" || !Popups.prepare(id, url) { return .Page(empty_page(204)) }
+            return .Page(json_page(200, Json.object().with("start", Json.str("/api/oauth2-start?state=$id"))))
+        }
+        return .Page(json_page(404, record_error(404, "Missing or invalid client id.", Json.object())))
+    }
+    .Page(json_page(405, record_error(405, "Method not allowed.", Json.object())))
+}
+
+/// Whether a request comes from a page of this server.
+priv fn from_own_page(a: Ask) -> bool {
+    let site = a.header("sec-fetch-site")
+    if site != "" { return site == "same-origin" }
+    let origin = a.header("origin")
+    a.header("host") != "" && (origin == "https://${a.header("host")}" || origin == "http://${a.header("host")}")
+}
+
+/// A page of the sign-in through another site. No other page can show it in a frame.
+priv fn popup_page(status: u16, text: str, more: str) -> HttpOut {
+    let p = page(status, "text/html; charset=utf-8", "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Sign in</title><p id=\"text\">$text</p>$more</html>")
+    p.add("Cache-Control", "no-store")
+    p.add("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+    p.add("X-Frame-Options", "DENY")
+    p
+}
+
+priv const POPUP_DONE: str = "Auth completed. You can close this window and go back to the app."
+priv const POPUP_FAILED: str = "Failed to authenticate. You can close this window and go back to the app to try again."
+
+priv fn is_popup_id(id: str) -> bool {
+    if id.len() != 40 { return false }
+    for b in std.bytes.of_str(id) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return false } }
+    true
+}
+
+priv fn popup_cookie(id: str) -> str { "pbvex_sign_in_${id[0..12]}" }
+
+/// The page that a sign-in starts from. It goes on by itself in a window that the app opened. Whoever got here through a
+/// link is asked, because the sign-in may be somebody else's.
+priv fn start_popup(a: Ask) -> HttpOut needs { Popups, std.sys.Random } {
+    if a.method == "POST" {
+        let id = first_of(parse_query(std.text.from_utf8_slice(a.body) ?? ""), "state")
+        let secret = random_text(40, POPUP_LETTERS) ?? ""
+        if !from_own_page(a) || secret == "" { return popup_page(403, POPUP_FAILED, "") }
+        let to = Popups.leave_for(id, secret)
+        let .Some(url) = to else { return popup_page(404, POPUP_FAILED, "") }
+        let p = empty_page(303)
+        p.add("Location", url)
+        p.add("Cache-Control", "no-store")
+        p.add("Set-Cookie", "${popup_cookie(id)}=$secret; Path=/api/oauth2-redirect; Max-Age=600; HttpOnly; SameSite=Lax${if a.header("origin").starts_with("https://") { "; Secure" } else { "" }}")
+        return p
+    }
+    let id = first_of(a.query, "state")
+    if !Popups.prepared(id) { return popup_page(404, POPUP_FAILED, "") }
+    popup_page(200, "Go on only if you just chose to sign in in the app yourself. If somebody sent you here, close this window: they would get into your account.",
+        "<form method=\"post\" action=\"/api/oauth2-start\"><input type=\"hidden\" name=\"state\" value=\"$id\"><button>Go on</button></form><script>if (window.opener) { document.getElementById('text').textContent = 'One moment.'; document.forms[0].hidden = true; document.forms[0].submit() }</script>")
+}
+
+priv fn finish_popup(a: Ask) -> HttpOut needs { Popups, std.sys.Random } {
+    if a.method == "POST" {
+        let given = parse_query(std.text.from_utf8_slice(a.body) ?? "")
+        let key = first_of(given, "key")
+        if key != "" { return empty_page(if from_own_page(a) && Popups.claim(first_of(given, "state"), key) { 204 } else { 404 }) }
+        // Some providers post the result as a form. The browser sends no cookie with that, but does when it asks again.
+        let p = empty_page(303)
+        let back: Vec<(str, str)> = []
+        for k in ["state", "code", "error"] { if first_of(given, k) != "" { back.push((k.clone(), first_of(given, k))) } }
+        p.add("Location", "/api/oauth2-redirect?${encode_query(back)}")
+        p.add("Cache-Control", "no-store")
+        return p
+    }
+    let (id, code, error) = (first_of(a.query, "state"), first_of(a.query, "code"), first_of(a.query, "error"))
+    let out = Json.object().with("state", Json.str(id)).with("code", Json.str(code))
+    if error != "" { out.set("error", Json.str(error)) }
+    if !is_popup_id(id) { return popup_page(200, POPUP_FAILED, "<script>window.close()</script>") }
+    let secret = ""
+    for part in a.header("cookie").split(";") { if part.trim().starts_with("${popup_cookie(id)}=") { secret = part.trim()[popup_cookie(id).len() + 1..part.trim().len()].clone() } }
+    let key = random_text(40, POPUP_LETTERS) ?? ""
+    let good = error == "" && code != ""
+    match Popups.complete(id, secret, key, out) {
+        .Done => popup_page(200, if good { POPUP_DONE } else { POPUP_FAILED }, "<script>window.close()</script>"),
+        .Lost => popup_page(200, POPUP_FAILED, "<script>window.close()</script>"),
+        // Apps that open the other site themselves, without the start page. Only a window that a page opened can go on.
+        .Held => popup_page(200, "This sign-in didn't start in this browser. If somebody sent you a link to it, close this window. Otherwise go back to the app and try again.",
+            "<script>if (window.opener) fetch('/api/oauth2-redirect', { method: 'POST', body: new URLSearchParams({ state: '$id', key: '$key' }) }).then((r) => { document.getElementById('text').textContent = r.ok && $good ? '$POPUP_DONE' : '$POPUP_FAILED'; window.close() })</script>"),
+    }
+
+}
+
+// --- the protocol ---
+
+priv fn caller_of(a: Ask, origin: str) -> (Caller, str) needs { sql.Db, std.sys.Clock } {
+    let who = authenticate(a.header("authorization"))
+    (Caller { identity: who.identity, request_id: a.id.clone(), origin: origin.clone(), group: who.group.clone(), account: who.id.clone(), seal: who.seal.clone(), until: who.until }, who.key)
+}
+
+priv fn protocol(a: Ask, o: WebOptions, keys: KeyRing) -> Answer needs { Api } fails { ApiError } {
+    let rest = a.path[API.len()..a.path.len()].clone()
+    let files = Site.settings().storage_path
+    if a.path == files || a.path.starts_with("$files/") {
+        if a.method == "OPTIONS" { return .Page(preflight(a)) }
+        return .Page(match try storage(a, a.path[files.len()..a.path.len()].clone()) {
+            .Ok(p) => p,
+            .Err(e) => {
+                let hidden = e.status() == 500
+                if hidden { Logs.write("error", "PBVex storage request failed", Json.object().with("requestId", Json.str(a.id)).with("error", Json.str(e.message))) }
+                let p = error_page(ApiError { status: e.status(), code: e.code.clone(), message: if hidden { "Internal server error." } else { e.message.clone() }, detail: true }, a.id)
+                p.add("Cache-Control", "no-store")
+                p
+            },
+        })
+    }
+    let parts = rest.split("/")
+    let first: str = if parts.len() > 1 { parts[1].clone() } else { "" }
+    match first {
+        "call" | "realtime" => {
+            if a.method == "OPTIONS" { return .Page(preflight(a)) }
+            if rest == "/call" && a.method == "POST" { return .Page(call(a, keys)?) }
+            if rest == "/realtime" { return subscribe(a, o)? }
+            if rest == "/realtime/session" && a.method == "POST" { return open_session(a, o)? }
+            if rest == "/realtime/session/subscriptions" && a.method == "POST" { return .Page(change_session(a)?) }
+            reject(404, "not_found", "Not found.")?
+        },
+        "deployments" | "jobs" | "admin" => {
+            if a.method == "OPTIONS" { return .Page(preflight(a)) }
+            .Page(admin(a, o, keys, first, parts)?)
+        },
+        _ => .Page(http_action(a, keys, rest)?),
+    }
+}
+
+/// Runs `f` for the active deployment, so that nothing forgets to release it.
+priv fn limits_now() -> Limits needs { Backend, Loaded } fails { ApiError } {
+    let d = active_deployment() catch { _ => fail ApiError { status: 404, code: "not_found", message: "Function not found." } }
+    let out = std.sync.Shared.with(d) { d => d.manifest.limits }
+    std.sync.Shared.release(move d)
+    out
+}
+
+priv fn call_error(e: CallError) -> ApiError {
+    match e {
+        .App { category, data } => {
+            let (status, message) = category_problem(category)
+            ApiError { status, code: if status == 500 { "internal" } else { category.clone() }, message, data: data.clone() }
+        },
+        .NotFound => ApiError { status: 404, code: "not_found", message: "Function not found." },
+        .ArgsTooLarge => ApiError { status: 400, code: "bad_request", message: "Invalid function arguments." },
+        .Timeout => ApiError { status: 504, code: "internal", message: "Request timed out." },
+        .Canceled => ApiError { status: 400, code: "bad_request", message: "Request canceled." },
+        .Denied => ApiError { status: 503, code: "internal", message: "Execution admission unavailable or denied." },
+        _ => ApiError { status: 500, code: "internal", message: "Internal server error." },
+    }
+}
+
+priv fn call(a: Ask, keys: KeyRing) -> HttpOut needs { Api } fails { ApiError } {
+    let max: u64 = 1048576
+    if (try limits_now()) is .Ok(l) { max = l.args_bytes }
+    if a.body.len() > max + 65536 { return reject(413, "bad_request", "Request body too large.")? }
+    let j = Json.parse_bytes(a.body) catch { Invalid { .. } => fail ApiError { status: 400, code: "bad_request", message: "Invalid request body.", detail: true } }
+    let .Obj(members) = j else { return bad_ask("Invalid request body.")? }
+    for m in members { if m.key != "name" && m.key != "args" { return bad_ask("Invalid request body.")? } }
+    let name = j.text("name") ?? ""
+    if name == "" { return bad_ask("Missing function name.")? }
+    let args: Json = if j.get("args") is .Some(x) { x.to_owned() } else { Json.object() }
+    let (caller, _) = caller_of(a, "rpc")
+    let d = active_deployment() catch { _ => fail ApiError { status: 404, code: "not_found", message: "Function not found." } }
+    let out: Result<Json, CallError> = std.sync.Shared.with(d) { d =>
+        try {
+            let f = d.manifest.function(name) ?? fail CallError.NotFound
+            if !f.public || f.kind == "httpAction" { fail CallError.NotFound }
+            call_function(d, keys, name, args, caller) catch { e => { log_failure(e, .Some(f), caller); fail e } }
+        }
+    }
+    std.sync.Shared.release(move d)
+    match out {
+        .Ok(v) => json_page(200, Json.object().with("result", v).with("requestId", Json.str(a.id))),
+        .Err(e) => fail call_error(e),
+    }
+}
+
+// --- HTTP actions ---
+
+/// The action for a method and path: an exact path, or else the longest prefix.
+priv fn find_route(m: Manifest, method: str, path: str) -> Option<str> {
+    let best: Option<str> = .None
+    let longest: u64 = 0
+    let bare = path.clone()
+    if path.starts_with("/") { bare = path[1..path.len()].clone() }
+    for f in m.functions {
+        let r: Route = if f.route is .Some(x) { x.clone() } else { continue }
+        if f.kind != "httpAction" || r.method != method { continue }
+        if r.path != "" {
+            let want = r.path.clone()
+            if r.path.starts_with("/") { want = r.path[1..r.path.len()].clone() }
+            if want == bare { return .Some(f.name.clone()) }
+        }
+        if r.prefix != "" {
+            let want = r.prefix.clone()
+            if r.prefix.starts_with("/") { want = r.prefix[1..r.prefix.len()].clone() }
+            if bare.starts_with(want) && (best is .None || want.len() > longest) { best = .Some(f.name.clone()); longest = want.len() }
+        }
+    }
+    best
+}
+
+priv fn http_action(a: Ask, keys: KeyRing, path: str) -> HttpOut needs { Api } fails { ApiError } {
+    let total: u64 = 0
+    for (k, v) in a.headers {
+        total += k.len() + v.len()
+        if k.len() > 256 || v.len() > 8192 { return reject(431, "bad_request", "Request headers too large or invalid.")? }
+    }
+    if a.headers.len() > 100 || total > 65536 { return reject(431, "bad_request", "Request headers too large or invalid.")? }
+    let d = active_deployment() catch { _ => fail ApiError { status: 404, code: "not_found", message: "Deployment not found.", detail: true } }
+    let ahead = is_preflight(a)
+    let method = if ahead { a.header("access-control-request-method") } else { a.method.clone() }
+    if method == "HEAD" { method = "GET" }
+    let (caller, _) = caller_of(a, "http_action")
+    let out: Result<HttpOut, ApiError> = std.sync.Shared.with(d) { d =>
+        try {
+            let name = find_route(d.manifest, method, path)
+            let .Some(name) = name else { return .Err(if ahead { ApiError { status: 404, code: "not_found", message: "Not found." } } else { ApiError { status: 404, code: "not_found", message: "Deployment not found.", detail: true } }) }
+            if ahead { return .Ok(preflight(a)) }
+            if a.body.len() > d.manifest.limits.args_bytes { return .Err(ApiError { status: 413, code: "bad_request", message: "Request body too large." }) }
+            let base = Site.settings().app_url
+            let url = "${if base == "" { "http://localhost:8090" } else { trim_slash(base) }}${a.raw_path}${if a.raw_query == "" { "" } else { "?" }}${a.raw_query}"
+            let ask = HttpIn { method: a.method.clone(), url, headers: a.headers.clone(), body: a.body.clone() }
+            call_http(d, keys, name, ask, caller) catch { e => { log_failure(e, d.manifest.function(name), caller); fail call_error(e) } }
+        }
+    }
+    std.sync.Shared.release(move d)
+    let reply = match out { .Ok(x) => x, .Err(e) => fail e }
+    clean_reply(reply, a.method)
+}
+
+priv fn clean_reply(given: HttpOut, method: str) -> HttpOut {
+    let out = HttpOut { status: given.status, headers: [], body: given.body.clone() }
+    let typed = false
+    let hop: Vec<str> = ["connection", "keep-alive", "transfer-encoding", "trailer", "upgrade", "proxy-authenticate", "proxy-authorization", "host", "content-length", "x-request-id"]
+    for (k, v) in given.headers {
+        let name = lower(k)
+        if hop.contains(name) || name.starts_with("access-control-") { continue }
+        if name == "content-type" { typed = true }
+        out.add(canonical_header(k), v)
+    }
+    if !typed { out.add("Content-Type", "text/plain; charset=utf-8") }
+    if given.status == 204 || given.status == 205 || given.status == 304 { out.body = [] }
+    let _ = method
+    out
+}
+
+// --- live queries ---
+
+priv fn needs_events(a: Ask) fails { ApiError } {
+    let accept = lower(a.header("accept"))
+    if !accept.contains("text/event-stream") && !accept.contains("*/*") { fail ApiError { status: 406, code: "bad_request", message: "Accept header must include text/event-stream." } }
+}
+
+priv fn needs_json(a: Ask) fails { ApiError } {
+    if a.header("content-type") == "" { fail ApiError { status: 415, code: "bad_request", message: "Content-Type is required." } }
+    if media_type(a.header("content-type")) != "application/json" { fail ApiError { status: 415, code: "bad_request", message: "Content-Type must be application/json." } }
+}
+
+/// Checks a request for a subscription.
+priv fn new_subscription(id: str, path: str, args: Json, size: u64, request_id: str) -> Subscription needs { Backend, Loaded } fails { ApiError } {
+    if !is_hex(id, 64) { return bad_ask("Invalid subscription id.")? }
+    if path == "" || path.len() > 512 { return bad_ask("Invalid function path.")? }
+    let d = active_deployment() catch { _ => fail ApiError { status: 404, code: "not_found", message: "Function not found." } }
+    let (known, max) = std.sync.Shared.with(d) { d =>
+        let f = d.manifest.function(path)
+        (if f is .Some(x) { x.public && x.kind == "query" } else { false }, d.manifest.limits.args_bytes)
+    }
+    std.sync.Shared.release(move d)
+    if !known { return reject(404, "not_found", "Function not found.")? }
+    if size > max + 65536 { return reject(413, "bad_request", "Request body too large.")? }
+    if !wire_ok(args) { return bad_ask("Invalid function arguments.")? }
+    if subscription_id(path, args) != id { return bad_ask("Subscription id does not match path and args.")? }
+    Subscription { id: id.clone(), path: path.clone(), args: args.clone(), request_id: request_id.clone() }
+}
+
+priv fn opened(status: u16) -> Answer fails { ApiError } {
+    if status == 503 { return reject(503, "internal", "Too many realtime connections.")? }
+    if status == 429 { return reject(429, "bad_request", "Too many realtime connections from this address.")? }
+    .Events
+}
+
+priv fn subscribe(a: Ask, o: WebOptions) -> Answer needs { Api } fails { ApiError } {
+    let id = ""
+    let path = ""
+    let args: Json = Json.Null
+    if a.method == "GET" {
+        needs_events(a)?
+        for name in ["id", "path", "args"] {
+            let n: u64 = 0
+            for (k, _) in a.query { if k == name { n += 1 } }
+            if n > 1 { return bad_ask("Duplicate query parameter.")? }
+            if n == 0 { return bad_ask("Missing id, path, or args query parameter.")? }
+        }
+        id = first_of(a.query, "id")
+        path = first_of(a.query, "path")
+        args = Json.parse(first_of(a.query, "args")) ?? bad_ask("Invalid function arguments.")?
+    } else if a.method == "POST" {
+        needs_events(a)?
+        needs_json(a)?
+        let j = Json.parse_bytes(a.body) ?? bad_ask("Invalid request body.")?
+        if !(j is .Obj(_)) { return bad_ask("Invalid request body.")? }
+        if j.get("args") is .None { return bad_ask("Missing id, path, or args.")? }
+        id = j.text("id") ?? bad_ask("Missing id, path, or args.")?
+        path = j.text("path") ?? bad_ask("Missing id, path, or args.")?
+        args = if j.get("args") is .Some(x) { x.to_owned() } else { Json.Null }
+    } else { return reject(404, "not_found", "Not found.")? }
+    let s = new_subscription(id, path, args, a.body.len(), a.id)?
+    let (caller, key) = caller_of(a, "realtime")
+    opened(Live.open(a.conn, id, false, key, near(a, o), caller, [s]))?
+}
+
+priv fn open_session(a: Ask, o: WebOptions) -> Answer needs { Api } fails { ApiError } {
+    needs_events(a)?
+    let id = random_hex(32) ?? reject(500, "internal", "Internal server error.")?
+    let (caller, key) = caller_of(a, "realtime")
+    opened(Live.open(a.conn, id, true, key, near(a, o), caller, []))?
+}
+
+priv fn change_session(a: Ask) -> HttpOut needs { Api } fails { ApiError } {
+    if media_type(a.header("content-type")) != "application/json" { return reject(415, "bad_request", "Content-Type must be application/json.")? }
+    let j = Json.parse_bytes(a.body) catch { Invalid { .. } => fail ApiError { status: 400, code: "bad_request", message: "Invalid request body.", detail: true } }
+    if !(j is .Obj(_)) { return bad_ask("Invalid request body.")? }
+    let session = j.text("session") ?? ""
+    if !is_hex(session, 64) { return bad_ask("Invalid session id.")? }
+    let remove: Vec<str> = []
+    if j.get("unsubscribe") is .Some(list) {
+        if !(list is .Null) {
+            let .Arr(items) = list else { return bad_ask("Invalid request body.")? }
+            for x in items { if x is .Str(s) { remove.push(s.clone()) } else { return bad_ask("Invalid request body.")? } }
+        }
+    }
+    let entries: Vec<Json> = []
+    if j.get("subscribe") is .Some(list) {
+        if !(list is .Null) {
+            let .Arr(items) = list else { return bad_ask("Invalid request body.")? }
+            entries = items.clone()
+        }
+    }
+    if entries.len() + remove.len() > MAX_CHANGES { return bad_ask("Too many subscription changes in one request.")? }
+    for id in remove { if !is_hex(id, 64) { return bad_ask("Invalid subscription id.")? } }
+    for e in entries {
+        if !(e is .Obj(_)) { return bad_ask("Invalid request body.")? }
+        if !is_hex(e.text("id") ?? "", 64) { return bad_ask("Invalid subscription id.")? }
+    }
+    let add: Vec<Subscription> = []
+    let failed: Vec<str> = []
+    for e in entries {
+        let id = e.text("id") ?? ""
+        let made = try {
+            if e.get("args") is .None { return_missing()? }
+            new_subscription(id, e.text("path") ?? bad_ask("Invalid function path.")?, if e.get("args") is .Some(x) { x.to_owned() } else { Json.Null }, e.size(), a.id)?
+        }
+        match made {
+            .Ok(s) => add.push(s),
+            .Err(x) => failed.push(event(id, "message", ",\"payload\":${problem(x.code, x.message, a.id, .None).encode()}")),
+        }
+    }
+    let (_, key) = caller_of(a, "realtime")
+    match Live.change(session, key, add, remove) {
+        403 => reject(403, "forbidden", "Realtime session belongs to a different auth identity.")?,
+        404 => reject(404, "not_found", "Realtime session not found.")?,
+        _ => {
+            for f in failed { Live.tell(session, f) }
+            empty_page(204)
+        },
+    }
+}
+
+priv fn return_missing() fails { ApiError } { fail ApiError { status: 400, code: "bad_request", message: "Missing args." } }
+
+// --- administration ---
+
+priv fn admin(a: Ask, o: WebOptions, keys: KeyRing, part: str, parts: Vec<str>) -> HttpOut needs { Api } fails { ApiError } {
+    let header = a.header("authorization")
+    let dev = part == "deployments" && o.dev_token != "" && std.crypto.ct_eq(std.bytes.of_str(header), std.bytes.of_str("Bearer ${o.dev_token}"))
+    let who = authenticate(header)
+    if !dev && !who.admin { return reject(401, "unauthorized", "Unauthorized.")? }
+    if part == "admin" { return admin_api(a, o, keys, parts, who.id)? }
+    let id: str = if parts.len() > 2 { parts[2].clone() } else { "" }
+    let verb: str = if parts.len() > 3 { parts[3].clone() } else { "" }
+    if parts.len() > 4 { return reject(404, "not_found", "Not found.")? }
+    if part == "deployments" {
+        return try {
+            match "${a.method} ${if id == "" { "" } else { "id" }} $verb" {
+                "POST  " => json_page(201, deploy(a)?),
+                "GET  " => json_page(200, list_deployments()?),
+                "POST id activate" => {
+                    let j = Json.parse_bytes(a.body) ?? fail DeployError { code: "bad_request", message: "Invalid activation request." }
+                    if j.get("atomic") is .Some(.Bool(true)) {} else { fail DeployError { code: "bad_request", message: "Invalid activation request." } }
+                    let out = activate(id, true, keys)?
+                    Signals.job_added()
+                    Live.touch()
+                    note_change(who.id, "deployment.activate", [("deployment", id.clone())])
+                    json_page(200, out)
+                },
+                "POST id rollback" => {
+                    let out = rollback(id, keys)?
+                    Signals.job_added()
+                    Live.touch()
+                    note_change(who.id, "deployment.rollback", [("deployment", id.clone())])
+                    json_page(200, out)
+                },
+                _ => fail ApiError { status: 404, code: "not_found", message: "Not found." },
+            }
+        } catch {
+            ApiError { status, code, message, detail, data } => fail ApiError { status, code: code.clone(), message: message.clone(), detail, data: data.clone() },
+            DeployError { code, message } => fail deploy_error(code, message, dev, a.id),
+        }
+    }
+    if part == "jobs" { return jobs(a, id, verb, who.id)? }
+    reject(404, "not_found", "Not found.")?
+}
+
+/// What the deployer sees of a refused deployment. The reason never holds values of documents, paths or SQL. That
+/// of an internal error goes only to the developer's own machine and to the log.
+priv fn deploy_error(code: str, cause: str, dev: bool, request_id: str) -> ApiError needs { Logs } {
+    let (status, name, message): (u16, str, str) = match code {
+        "bad_request" => (400, "bad_request", if cause == "Invalid activation request." { cause.clone() } else { "Invalid deployment upload." }),
+        "too_large" => (413, "bad_request", "Upload exceeds active size limit."),
+        "not_found" => (404, "not_found", "Deployment not found."),
+        "invalid_manifest" => (400, "invalid_manifest", "Invalid deployment upload."),
+        "bundle_hash_mismatch" => (400, "bundle_hash_mismatch", "Invalid deployment upload."),
+        "invalid_function" => (400, "invalid_function", "Invalid bundle."),
+        "activation_failed" => (400, "activation_failed", "Activation failed."),
+        _ => (500, "internal", "Internal server error."),
+    }
+    Logs.write("warn", "PBVex deployment refused", Json.object().with("code", Json.str(code)).with("error", Json.str(cause)).with("requestId", Json.str(request_id)))
+    if status == 400 && message != cause { message = "${message[0..message.len() - 1]}: ${cut_text(cause, 2000)}" }
+    if status == 500 && dev { message = "$message Cause: $cause" }
+    ApiError { status, code: name, message, detail: true }
+}
+
+priv fn deploy(a: Ask) -> Json needs { Api } fails { DeployError } {
+    let max: u64 = MAX_UPLOAD_BYTES
+    if (try limits_now()) is .Ok(l) { max = l.upload_bytes }
+    // The bundle travels as base64, next to a manifest of at most its size.
+    if a.body.len() > max / 3 * 4 + 16777216 { fail DeployError { code: "too_large", message: "the upload is too large" } }
+    let j = Json.parse_bytes(a.body) catch { Invalid { message } => fail DeployError { code: "bad_request", message: message.clone() } }
+    let u = Upload.parse(j) catch { UploadError { code, message } => fail DeployError { code: code.clone(), message: message.clone() } }
+    upload(u)?
+}
+
+priv fn jobs(a: Ask, id: str, verb: str, me: str) -> HttpOut needs { Api } fails { ApiError } {
+    if id == "" {
+        if a.method != "GET" { return reject(404, "not_found", "Not found.")? }
+        let given = first_of(a.query, "limit")
+        let limit: u64 = if given == "" { 50 } else { std.num.parse_u64(given) ?? bad_ask("Invalid limit.")? }
+        if limit == 0 || limit > 200 { return bad_ask("Invalid limit.")? }
+        let list = list_jobs(first_of(a.query, "status"), limit, first_of(a.query, "cursor"), first_of(a.query, "function")) catch {
+            Invalid { message } => bad_ask(message)?,
+            _ => reject(500, "internal", "Internal server error.")?,
+        }
+        return json_page(200, place_jobs(list))
+    }
+    let found = find_job(id) ?? reject(500, "internal", "Internal server error.")?
+    let job = found ?? reject(404, "not_found", "Job not found.")?
+    if a.method == "GET" && verb == "" { return json_page(200, place_job(job.describe(), job_places())) }
+    if a.method != "POST" { return reject(404, "not_found", "Not found.")? }
+    let ok = match verb {
+        "cancel" => cancel_job(id, "") ?? reject(500, "internal", "Internal server error.")?,
+        "retry" => retry_job(id) ?? reject(500, "internal", "Internal server error.")?,
+        _ => reject(404, "not_found", "Not found.")?,
+    }
+    if !ok { return bad_ask("Job state does not allow this operation.")? }
+    if verb == "cancel" { Signals.job_cancelled(id) } else { Signals.job_added() }
+    Signals.changed()
+    note_change(me, "job.$verb", [("jobId", id.clone())])
+    json_page(200, Json.object().with(if verb == "cancel" { "canceled" } else { "retried" }, .Bool(true)))
+}
+
+// --- files ---
+
+priv fn storage(a: Ask, rest: str) -> HttpOut needs { Api } fails { FileError } {
+    let parts = rest.split("/")
+    let reads = a.method == "GET" || a.method == "HEAD"
+    if parts.len() == 3 && parts[1] == "upload" && a.method == "POST" {
+        let name = a.header("x-upload-filename")
+        if name == "" { name = first_of(a.query, "filename") }
+        let f = receive_upload(parts[2], a.header("content-type"), name, a.body)?
+        return json_page(200, Json.object().with("storageId", Json.str(f.id)).with("metadata", f.describe()))
+    }
+    if parts.len() == 4 && parts[1] == "public" && parts[3] == "blob.bin" && reads {
+        let found = find_public_file(parts[2]) ?? lost()?
+        let f = found ?? fail FileError { code: "not_found", message: "file not found" }
+        let n = Site.settings().public_cache_s
+        return download(a, f, "public, max-age=$n, s-maxage=$n, must-revalidate, stale-if-error=0")?
+    }
+    if parts.len() == 2 && parts[1] != "" && reads {
+        let who = authenticate(a.header("authorization"))
+        let cache = check_link(parts[1], a.query, who.identity.text("tokenIdentifier") ?? "")?
+        let found = find_file(parts[1]) ?? lost()?
+        return download(a, found ?? fail FileError { code: "not_found", message: "file not found" }, cache)?
+    }
+    fail FileError { code: "not_found", message: "file not found" }
+}
+
+// --- the HTTP server ---
+
+/// The largest body of an ordinary request.
+priv const MAX_ASK_BYTES: u64 = 17825792
+
+pub layer Pages: http.Exchange needs { Site, Live, Popups, Peers } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        // The router wants an id per route, but every request is answered in the same place.
+        let id: u32 = 1
+        for m in [http.Method.Get, http.Method.Head, http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete, http.Method.Options] {
+            b.add_with_plan(m, "/", id, http.BodyPlan.Worker { max_bytes: .Some(MAX_ASK_BYTES) })?
+            b.add_with_plan(m, "/*rest", id + 1, http.BodyPlan.Worker { max_bytes: .Some(MAX_ASK_BYTES) })?
+            // A path with a limit of its own needs every method, or the others would find no route.
+            b.add_with_plan(m, "$API/deployments", id + 2, http.BodyPlan.Worker {})?
+            b.add_with_plan(m, "${Site.settings().storage_path}/upload/{token}", id + 3, http.BodyPlan.Worker { max_bytes: .Some(Site.settings().max_file_bytes) })?
+            id += 4
+        }
+    }
+    fn check_head(meta: http.RequestMeta, _req: http.Request) -> http.ExchangeHeadVerdict {
+        Peers.seen(meta.conn_id)
+        .Proceed
+    }
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome { http.Outcome.Reply(http.Response.text(404, "not found")) }
+    fn on_send(meta: http.RequestMeta, mut _head: http.ResponseHead) {
+        Live.ready(meta.conn_id)
+        Popups.started(meta.conn_id)
+    }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        Live.closed(meta.conn_id)
+        Popups.left(meta.conn_id)
+    }
+}
+
+/// A request on its way to a task that can answer it, and where the answer goes.
+pub linear struct Waiting { ask: Ask, back: std.sync.Sink<Answer> }
+
+/// Hands requests from the HTTP workers, which can't use the database, to the tasks of `answer_all`.
+pub layer Desk(queue: std.sync.Channel<Waiting>): http.WorkerHandler needs { std.sys.Random } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let a = read_ask(meta, req)
+        let id = a.id.clone()
+        let back: std.sync.Channel<Answer> = std.sync.Channel.new<Answer>(1)
+        defer drop_answers(move back)
+        match queue.try_send(Waiting { ask: move a, back: back.sink() }) {
+            .Ok(_) => {},
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                drop_waiting(move item)
+                return http.Outcome.Reply(http.Response.text(503, "The server is stopping."))
+            },
+        }
+        let answer = back.recv() catch { _ => return http.Outcome.Reply(http.Response.text(503, "The server is stopping.")) }
+        match answer {
+            .Page(p) => http.Outcome.Reply(p.into_response()),
+            .Events => {
+                let head = http.ResponseHead.sse()
+                for (k, v) in [("X-Request-Id", id.clone()), ("Access-Control-Allow-Origin", "*"), ("Access-Control-Expose-Headers", "X-Request-Id")] {
+                    head = http.ResponseHead.with_header(move head, k, v) catch { _ => return http.Outcome.Abort }
+                }
+                http.Outcome.Sse { head, config: http.SseConfig { max_queue_bytes: 16777216, heartbeat_ms: 0, write_timeout_ms: 30000 } }
+            },
+        }
+    }
+}
+
+priv fn drop_answers(move c: std.sync.Channel<Answer>) { std.sync.Channel.release(move c) }
+
+priv fn drop_waiting(move w: Waiting) {
+    let Waiting { back, .. } = move w
+    std.sync.Sink.release(move back)
+}
+
+/// Answers requests until the queue closes. Several of these run side by side.
+pub fn answer_all(queue: std.sync.Channel<Waiting>, o: WebOptions, keys: KeyRing) needs { Api } {
+    loop {
+        let w = queue.recv() catch { _ => return }
+        let Waiting { ask, back } = move w
+        let _ = back.try_send(respond(ask, o, keys))
+        std.sync.Sink.release(move back)
+    }
+}

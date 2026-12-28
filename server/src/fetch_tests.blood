@@ -1,0 +1,114 @@
+namespace pbvex
+
+/// Knows one name.
+priv layer OneName(name: str, addresses: Vec<str>): http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == name { return addresses.clone() }
+        // What stands in the URL itself.
+        [host.replace("[", "").replace("]", "")]
+    }
+}
+
+priv fn get(url: str) -> Json { Json.object().with("url", Json.str(url)).with("timeoutMs", Json.int(3000)) }
+
+priv fn listens(at: std.sys.SocketAddr) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(at, std.sys.ListenOptions {})?
+    let port = try std.sys.Net.local_port(fd)
+    match port {
+        .Ok(n) => (move fd, n),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+/// Answers one request with `reply`.
+priv fn answers(fd: std.os.Fd, reply: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(fd)?
+    defer std.sys.Net.close_quiet(move peer)
+    let asked = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(peer, mut asked)?
+    std.sys.Net.send(peer, std.bytes.of_str(reply))?
+}
+
+/// Whether somebody waits to be accepted.
+priv fn was_called(fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let got = try std.sys.Net.accept(fd)
+    match move got {
+        .Ok(peer) => {
+            std.sys.Net.close_quiet(move peer)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+test "requests go out over IPv6" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (fd, port) = listens(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 0))?
+        defer std.sys.Net.close_quiet(move fd)
+        // Nobody listens there on IPv4, which is tried first.
+        let hosts: Vec<(str, Vec<str>)> = [("six.test", ["::1"]), ("both.test", ["127.0.0.1", "::1"]), ("[::1]", ["::1"])]
+        for (host, addresses) in hosts {
+            scope {
+                let answer = fork { try answers(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi") }
+                let res = provide { OneName(host, addresses) } { provide { http.Client.Reactor(outgoing(true)) } { try send_http(get("http://$host:$port/")) } }
+                let _ = std.tasks.Task.join_ok(move answer)
+                assert (res?).num("statusCode") == .Some(200.0)
+            }
+        }
+    }
+}
+
+test "private addresses are refused, however they are written" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (six, port) = listens(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 0))?
+        defer std.sys.Net.close_quiet(move six)
+        let private = [
+            "::1", "::", "fc00::1", "fd12:3456::1", "fe80::1", "febf::1", "fec0::1", "ff02::1", "2002:7f00:1::1", "2001:0:7f00:1::1",
+            "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:a9fe:a9fe", "::127.0.0.1", "64:ff9b::127.0.0.1", "64:ff9b::10.0.0.1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::a00:1",
+            "127.0.0.1", "10.0.0.1", "169.254.169.254",
+        ]
+        for a in private {
+            // By a name, by a name that also has a public address, and in the URL itself.
+            let lists: Vec<Vec<str>> = [[a.clone()], ["2606:4700:4700::1111", a.clone()], [a.clone(), "1.1.1.1"]]
+            for addresses in lists {
+                let res = provide { OneName("name.test", addresses) } { provide { http.Client.Reactor(outgoing(false)) } { try send_http(get("http://name.test:$port/")) } }
+                assert res is .Err(e) && e.message.contains("private")
+            }
+            let host: str = if a.contains(":") { "[$a]" } else { a.clone() }
+            let res = provide { OneName("", []) } { provide { http.Client.Reactor(outgoing(false)) } { try send_http(get("http://$host:$port/")) } }
+            assert res is .Err(_)
+        }
+        assert !was_called(six)?
+    }
+}
+
+test "a redirect to a private address isn't followed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (first, port) = listens(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 0))?
+        defer std.sys.Net.close_quiet(move first)
+        let (second, hidden) = listens(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 0))?
+        defer std.sys.Net.close_quiet(move second)
+        scope {
+            let answer = fork { try answers(first, "HTTP/1.1 302 Found\r\nLocation: http://[::1]:$hidden/\r\nContent-Length: 0\r\n\r\n") }
+            let res = provide { OneName("six.test", ["::1"]) } { provide { http.Client.Reactor(outgoing(true)) } { try send_http(get("http://six.test:$port/")) } }
+            let _ = std.tasks.Task.join_ok(move answer)
+            assert (res?).num("statusCode") == .Some(302.0)
+        }
+        assert !was_called(second)?
+    }
+}
+
+test "mail goes out over IPv6" {
+    provide { std.sys.Host } {
+        let (fd, port) = listens(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 0))?
+        defer std.sys.Net.close_quiet(move fd)
+        // The first address refuses the connection.
+        let line = dial(["127.0.0.1", "::1"], port)?
+        std.sys.Net.close_quiet(move line)
+        assert was_called(fd)?
+    }
+}

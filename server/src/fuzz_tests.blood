@@ -1,0 +1,117 @@
+/// Feeds damaged input to everything that reads what others send. A fault ends the whole server, so none of this
+/// may cause one, whatever comes in. What the functions answer doesn't matter here.
+namespace pbvex
+
+/// A small generator, so that a failure can be repeated.
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    d.state % sides
+}
+
+priv const SPICES: [str; 24] = ["é", "\u{1F600}", "\u{2028}", "\0", "\"", "\\", "-", "9999999999999999999999", "1e999", "-1", "%", "%zz", "=", "bytes=-0", "..", "/", "{", "}", "[", ":", "\r\n", "<", "@", "PK\u{3}\u{4}"]
+
+/// Changes, removes, repeats and inserts a few pieces.
+priv fn damage(seed: str, mut d: Dice) -> Vec<u8> {
+    let b = std.bytes.of_str(seed)
+    for _ in 0..1 + d.roll(4) {
+        let n = b.len()
+        let at = if n == 0 { 0u64 } else { d.roll(n) }
+        let out: Vec<u8> = []
+        match d.roll(6) {
+            0 => { if n > 0 { b[at] = d.roll(256).to_u8() } },
+            1 => { b = b.slice(0, at) },
+            2 => { b = b.slice(at, n) },
+            3 => {
+                let to = std.num.min(at + d.roll(12), n)
+                for i in 0..n { if i < at || i >= to { out.push(b[i]) } }
+                b = out
+            },
+            4 => {
+                for i in 0..n { if i == at { for x in std.bytes.of_str(SPICES[d.roll(24)]) { out.push(x) } }; out.push(b[i]) }
+                b = out
+            },
+            _ => {
+                let to = std.num.min(at + d.roll(20), n)
+                for i in 0..to { out.push(b[i]) }
+                for i in at..n { out.push(b[i]) }
+                b = out
+            },
+        }
+    }
+    b
+}
+
+/// Damaged text is still valid UTF-8, as the server only treats that as text.
+priv fn damaged_text(seed: str, mut d: Dice) -> str { std.text.from_utf8(damage(seed, mut d)) ?? "é$seed" }
+
+test "damaged text doesn't end the process" {
+    let d = Dice { state: 88172645463325252 }
+    let kept: u64 = 0
+    for _ in 0..4000 {
+        for seed in ["2026-12-27 10:00:00.123Z", "2026-12-27T10:00:00.123Z"] { if parse_stamp(damaged_text(seed, mut d)) is .Some(_) { kept += 1 } }
+        for seed in ["*/5 0-12 1,2,3 * 1-5", "0 3 29 2 *"] { if Cron.parse(damaged_text(seed, mut d)) is .Some(c) { kept += 1; let _ = c.due(1, 2, 3, 4, 5) } }
+        for seed in ["Ann <ann@example.com>", "\"A, B\" <a@b.example>", "ann@example.com"] { if parse_address(damaged_text(seed, mut d)) is .Some(_) { kept += 1 } }
+        for seed in ["1h30m", "250ms", "1.5s"] { if parse_duration(damaged_text(seed, mut d)) is .Some(_) { kept += 1 } }
+        for seed in ["bytes=0-10", "bytes=-5", "bytes=5-", "bytes=0-1,4-5"] { if wanted_range(damaged_text(seed, mut d), d.roll(20)) is .Ok(_) { kept += 1 } }
+        for seed in ["Sun, 27 Dec 2026 10:00:00 GMT"] { if parse_http_date(damaged_text(seed, mut d)) is .Some(_) { kept += 1 } }
+        for seed in ["a=1&b=%C3%A9&c+d=%2F", "token=abc&thumb=10x10"] { kept += parse_query(damaged_text(seed, mut d)).len() }
+        for seed in ["10x20", "0x50f", "100x100t"] { if Thumb.parse(damaged_text(seed, mut d)) is .Some(_) { kept += 1 } }
+        for seed in ["text/plain; charset=utf-8", "image/svg+xml"] { kept += media_type(damaged_text(seed, mut d)).len() }
+        for seed in ["W/\"abc\", \"def\"", "*"] { if etag_in(damaged_text(seed, mut d), "\"def\"", true) { kept += 1 } }
+        for seed in ["content-type", "x-é-name"] { kept += canonical_header(damaged_text(seed, mut d)).len() }
+        for seed in ["pbv2.AQAAAAAAAAAB.cm9vdA.dGFza3M.YWJj.c2ln", "abc123"] { if OpaqueId.parse(damaged_text(seed, mut d)) is .Some(_) { kept += 1 } }
+        for seed in ["Grüße, please confirm your very long subject line for this account now"] { kept += header_text(damaged_text(seed, mut d)).len() }
+        for seed in ["report é.pdf", "a\"b\\c.txt"] { kept += disposition(damaged_text(seed, mut d), "text/plain").len() }
+        for seed in ["$$2a$$10$$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"] {
+            // Costs that take long are not what this is about.
+            let h = damaged_text(seed, mut d)
+            if h.len() != 60 { if password_ok("x", h) { kept += 1 } }
+        }
+        for seed in ["HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"a\":\"é1\"}", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n5\r\n\"é\"}\r\n0\r\n\r\n"] {
+            if whole_reply(damage(seed, mut d)) is .Some(_) { kept += 1 }
+        }
+    }
+    assert kept > 0
+}
+
+test "damaged JSON doesn't end the process" {
+    let d = Dice { state: 362436069 }
+    provide { AnyId } {
+        let kept: u64 = 0
+        let seed = "{\"a\":[1,-2.5e3,true,null,\"é\\u00e9\\ud83d\\ude00\"],\"b\":{\"$$integer\":\"AQAAAAAAAAA=\"},\"c\":{\"$$bytes\":\"AAEC\"},\"d\":{\"e\":{\"f\":[]}}}"
+        let fields = Json.parse("{\"a\":{\"type\":\"array\",\"element\":{\"type\":\"any\"}},\"b\":{\"type\":\"int64\"},\"c\":{\"type\":\"optional\",\"validator\":{\"type\":\"bytes\"}},\"d\":{\"type\":\"record\",\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"any\"}}}")?
+        for _ in 0..6000 {
+            if (try Json.parse_bytes(damage(seed, mut d))) is .Ok(j) {
+                kept += 1
+                kept += j.encode().len() + j.canonical_html().len()
+                if wire_ok(j) { kept += 1 }
+                if (try normalize_document(fields, j)) is .Ok(_) { kept += 1 }
+                if (try generic_key(j)) is .Ok(k) { kept += k.len() }
+                if j.get("a") is .Some(v) { let _ = try order_key(Json.object().with("type", Json.str("int64")), v.to_owned()) }
+            }
+            if (try Json.parse_bytes(damage(fields.encode(), mut d))) is .Ok(j) {
+                if descriptor_ok(j) { kept += 1 }
+                for name in ["a", "b", "c", "d"] { if j.get(name) is .Some(v) { if descriptor_ok(v.to_owned()) { let _ = value_ok(v.to_owned(), Json.int(1)) } } }
+            }
+        }
+        assert kept > 0
+    }
+}
+
+priv const FILES: [str; 14] = ["PK\u{3}\u{4}\u{14}\0\0\0\u{8}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\u{13}\0\0\0[Content_Types].xml..PK\u{3}\u{4}\u{14}\0\0\0\u{8}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\u{11}\0\0\0word/document.xml", "\u{0}\u{0}\u{0}\u{18}ftypisom\0\0\u{2}\0isomiso2",
+    "ID3\u{3}\0\0\0\0\u{21}\u{76}TIT2\0\0\0\u{5}\0\0\0abcd", "RIFF\u{24}\0\0\0WAVEfmt \u{10}\0\0\0", "OggS\0\u{2}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\u{1}\u{13}OpusHead\u{1}\u{2}", "<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\"/>", "<!DOCTYPE html><html><body>é</body></html>",
+    "#!/usr/bin/env -S python3 -u\nprint(1)\n", "{\"type\":\"FeatureCollection\",\"features\":[{\"a\":[1,2.5,-3e4,\"x\\u00e9\"]}]}", "{\"a\":1}\n{\"a\":2}\n[3]\n", "1\n00:00:01,000 --> 00:00:02,000\nHello\n", "a,b,c\n1,\"2,2\",3\n4,5,6\n", "BEGIN:VCARD\nVERSION:3.0\n", "\u{1A}Eß£B\u{82}\u{84}webm"]
+
+test "damaged files don't end the process" {
+    let d = Dice { state: 521288629 }
+    let kept: u64 = 0
+    for _ in 0..4000 { for seed in FILES { kept += sniff(damage(seed, mut d)).len() } }
+    // Short files and those of one byte only.
+    for n in 0..64 { for b in 0..256 { kept += sniff(Vec.filled<u8>(n, b.to_u8())).len() } }
+    assert kept > 0
+}

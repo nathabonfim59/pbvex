@@ -1,24 +1,68 @@
 # Changelog
 
 All notable PBVex changes are recorded here. PBVex uses Semantic Versioning.
-The PocketBase project has its own release history; inherited PocketBase
-entries are intentionally not duplicated in this changelog.
 
-## Unreleased
+## 2.0.0 - 2026-12-27
+
+The server is now written in Blood and does not contain PocketBase. Applications,
+the command line, and the clients stay compatible. The version before this one is
+0.7.1, and its data has to be copied. Read `site/docs/upgrading.md` before upgrading.
+
+### Breaking
+
+- A data directory of 0.7.1 or older has to be copied with
+  `pbvex-server import OLD_DIR --dir NEW_DIR`.
+- The dashboard that `--admin-ui` serves at `/_/` is another one.
+- PocketBase migrations, JavaScript hooks, and the APIs
+  of PocketBase other than those for accounts are gone.
+  `pbvex migrations pocketbase` fails with an explanation, and `pbvex serve` and
+  `pbvex dev` warn about files in `pbvex/pocketbaseMigrations`.
+- There is no server for Linux on 32-bit ARM, s390x, and ppc64le, nor for Windows on
+  ARM. macOS has to be version 15 or later.
+- Of the OAuth2 providers, Google, Microsoft, GitHub, Discord, and OpenID Connect
+  remain.
+- The server listens on IPv4 only and gets no TLS certificates by itself.
+- In `@pbvex/server`, the entries of the binary manifest have `os` and `arch` instead
+  of `goos`, `goarch` and `goarm`.
+
+### Added
+
+- `pbvex rollback [deploymentId]` undoes the active deployment and activates the one
+  before it.
+- `pbvex init` also makes `pbvex/tsconfig.json`, and `pbvex typecheck` uses it. It has the types
+  of `pbvex/globals`: what functions can use without an import, such as `URL`, `crypto` and
+  `console`, and nothing that they lack, such as `fetch` and `process`. Without the file,
+  `typecheck` uses the configuration of the project as before, and says so.
+- While `pbvex dev` runs, the other commands can use its server without a token.
+- `pbvex dev` keeps `.pbvex/dev`, with its data and token, out of Git by itself.
+- Functions can check signed webhooks, such as those of GitHub, Stripe and Slack: `crypto.subtle` has
+  `digest` with SHA-1, SHA-256, SHA-384 and SHA-512, and `importKey` (`raw`), `sign` and `verify` for
+  HMAC. Everything else in it fails with a `NotSupportedError`. The page about webhooks shows how.
+- The skills for coding assistants in `skills/` describe this version.
+- `runServer` in `@pbvex/server` runs the server in the foreground.
+- `ctx.auth.accountExists(tokenIdentifier)` tells a function whether an account still
+  exists.
+- `confirm-verification` takes the password of the account, and the server's page for the
+  link in the email asks for it instead of confirming when it opens.
+- Administrators can decide whether people may delete their own account.
+- The popup of `authWithOAuth2` starts at a page of the server, and only the browser that
+  started a sign-in can finish it.
+- The links in emails about accounts work without the dashboard: a small page answers them at `/_/`,
+  or the app's own `_/index.html` in the public directory.
+- The Linux servers are static programs that need no C library and run on any 64-bit
+  processor.
 
 ### Fixed
 
-- `ctx.db.query(table).fullTableScan()` works. It was typed and documented,
-  but calling it failed because the server had no such method.
-- `div` in a filter always divides in floating point. Whole numbers were
-  divided as integers, so `q.div(q.field('n'), 2)` was 2 for 5. `mod` gives
-  what `%` gives in JavaScript, also for negative numbers with a fraction.
-- A path under `/api/pbvex` that belongs to the platform but has no route, such
-  as `GET /api/pbvex/call` or a public file URL without `/blob.bin`, answers
-  404 with an error body. It answered an empty 200.
-- Live queries work from a page at another address than the server. The client
-  sends `Cache-Control`, which the CORS answer didn't allow, so browsers
-  refused the request.
+- `pbvex codegen`, `build`, `typecheck`, `dev`, and `deploy` work on a clean checkout
+  whose functions import `./_generated/server` or `./_generated/api`, also from
+  `crons.ts`. Bundles use references generated from the current sources instead of
+  the files that the last codegen left.
+- Handlers of component functions get typed arguments, and `defineComponent` accepts a schema
+  with tables without a type error.
+- `pbvex migrations create` fails when it can't ask the server for the active schema. Before, it
+  wrote a migration from nothing.
+- Stopping `pbvex serve` or `pbvex-server` with a signal also stops the server.
 
 ## 0.7.1 - 2026-10-03
 
@@ -67,8 +111,7 @@ entries are intentionally not duplicated in this changelog.
 
 - `POST /api/pbvex/realtime` and its GET form are documented as single-query
   streams for clients without the SDK (curl, scripts, devices, `EventSource`
-  pages). See "Advanced: single-query streams without the SDK" in
-  `docs/guides/client/realtime.md`.
+  pages). See "Without the packages" in `site/docs/client.md`.
 
 ## 0.6.0 - 2026-09-27
 
@@ -91,8 +134,7 @@ entries are intentionally not duplicated in this changelog.
   creation is denied because archive bytes cannot be reserved.
   Standalone deployments are unchanged. Providers reject settlements above
   a reservation as conflicts and keep the reservation and its usage
-  reserved for reconciliation instead of acknowledging an undercount. See
-  `docs/hosting-storage-quotas.md` for the wire contract and gaps.
+  reserved for reconciliation instead of acknowledging an undercount.
 - Experimental public `backend/hosting` Unix-socket policy/admission/event
   protocol, bounded reference service and explicit hosting bootstrap flags.
   Enabled mode adds dynamic settings/backup-download gates, denies restores
@@ -103,15 +145,14 @@ entries are intentionally not duplicated in this changelog.
   are integrated. Durable telemetry, dynamic managed-secret rotation and
   provider reconciliation sweeps remain integration gaps; native record
   uploads are quota-covered with documented limitations (asynchronous
-  record-deletion credits, denied on-demand thumbnail generation). See
-  `docs/hosting-policy-protocol.md` for the exact scope.
+  record-deletion credits, denied on-demand thumbnail generation).
 
 - `PBVEX_SMTP_*` server environment variables configure PocketBase's mail
   settings at startup. Only provided variables are applied, so
   dashboard-managed values for absent variables survive restarts, while a
   provided variable wins on boot. The variables have no command-line flags,
   and invalid values or combinations fail startup instead of being ignored.
-  See `docs/self-hosting.md` for the variable list and semantics.
+  See `site/docs/configuration.md` for the variable list and semantics.
 
 ### Changed
 

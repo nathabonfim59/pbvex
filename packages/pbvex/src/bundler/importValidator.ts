@@ -128,12 +128,21 @@ function formatPosition(position: SourcePosition): string {
   return `${position.file}:${position.line}:${position.column}`;
 }
 
-export function resolveRelativeModule(basePath: string, specifier: string, rootDir: string): string | undefined {
+export type GeneratedModuleName = 'api' | 'dataModel' | 'server';
+
+/** Names the generated module that a path (with or without extension) stands for, if any. */
+export function generatedModuleName(file: string, entryRoot: string): GeneratedModuleName | undefined {
+  const relative = path.relative(path.join(entryRoot, '_generated'), file).replace(/\.[jt]s$/, '');
+  return relative === 'api' || relative === 'dataModel' || relative === 'server' ? relative : undefined;
+}
+
+export function resolveRelativeModule(basePath: string, specifier: string, rootDir: string, entryDir = 'pbvex'): string | undefined {
   if (!specifier.startsWith('.')) return undefined;
   const resolved = path.resolve(path.dirname(basePath), specifier);
   const candidates = [resolved, `${resolved}.ts`, `${resolved}/index.ts`];
   for (const candidate of candidates) {
-    if (candidate.endsWith('.ts') && ts.sys.fileExists(candidate)) {
+    // Generated modules resolve even before the first codegen writes them.
+    if (candidate.endsWith('.ts') && (ts.sys.fileExists(candidate) || generatedModuleName(candidate, path.join(rootDir, entryDir)))) {
       return path.relative(rootDir, candidate).replace(/\\/g, '/');
     }
   }

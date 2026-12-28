@@ -1,0 +1,264 @@
+/// Copies the data of a PBVex server that was built on PocketBase into a new data directory.
+///
+/// The old directory is only read. Documents, accounts, sessions, files, jobs, deployments and signing
+/// keys keep their ids, so clients don't notice the change.
+namespace pbvex
+
+/// The database that is copied from, which is never written to. Each row comes as one JSON object.
+priv service Past {
+    fn rows(query: str, params: [str]) -> Vec<Json> fails { Invalid }
+}
+
+priv fn open_past(path: str) -> std.sync.Mutex<bsqlite.Database> needs { std.sys.Fs } fails { Invalid } {
+    match try bsqlite.Database.open(path) {
+        .Ok(db) => std.sync.Mutex.new(move db),
+        .Err(e) => fail Invalid { message: "$path can't be opened ($e). Stop the old server if it still runs" },
+    }
+}
+
+priv fn close_past(move db: std.sync.Mutex<bsqlite.Database>) needs { std.sys.Fs } { bsqlite.Database.close(std.sync.Mutex.into_inner(move db)) }
+
+priv layer PastRows(path: str): Past needs { std.sys.Fs } fails { Invalid } {
+    let db: std.sync.Mutex<bsqlite.Database> = open_past(path)?
+    defer close_past(move db)
+    fn rows(query: str, params: [str]) -> Vec<Json> fails { Invalid } {
+        let given: Vec<bsqlite.OwnedVal> = []
+        for p in params { given.push(bsqlite.OwnedVal.text(p)) }
+        let got = db.with { mut open => try open.query_params(query, given) }
+        let set = match got { .Ok(rows) => rows, .Err(e) => bad("the old database can't be read ($e): $query")? }
+        let out: Vec<Json> = []
+        for i in 0..set.len() {
+            if set.cell(i, 0) is .Some(.Text(v)) { out.push(Json.parse(std.text.from_utf8_slice(v) ?? bad("the old database holds text that isn't UTF-8")?)?) }
+        }
+        out
+    }
+}
+
+priv const COPY_CHUNK: u64 = 500
+
+priv fn cell(row: Json, name: str) -> str { row.text(name) ?? "" }
+priv fn whole(row: Json, name: str) -> i64 { (row.num(name) ?? 0.0).to_i64() }
+priv fn moment(row: Json, name: str) -> i64 { parse_stamp(cell(row, name)) ?? 0 }
+priv fn sql_name(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+priv fn sql_text(text: str) -> str { "'${text.replace("'", "''")}'" }
+
+/// The `json_object` of the named columns, all of them as text or numbers.
+priv fn columns_of(names: [str]) -> str {
+    let out = ""
+    for n in names { if out != "" { out.push(", ") }; out.push("${sql_text(n)}, ${sql_name(n)}") }
+    "json_object($out)"
+}
+
+priv fn past_table(name: str, columns: [str]) -> Vec<Json> needs { Past } fails { Invalid } {
+    if Past.rows("SELECT json_object('n', name) AS v FROM sqlite_master WHERE type = 'table' AND name = ?1", [name.clone()])?.len() == 0 { return [] }
+    Past.rows("SELECT ${columns_of(columns)} AS v FROM ${sql_name(name)} ORDER BY id", [])?
+}
+
+pub fn import_data(from: str, to: str) -> str needs { std.sys.Host } fails { Invalid, std.sys.IoError, sql.Error, std.os.Errno } {
+    let old = "$from/data.db"
+    if !std.sys.Fs.exists(old)? { return bad("$from has no data.db")? }
+    if std.sys.Fs.exists("$to/pbvex.db")? { return bad("$to already holds data")? }
+    std.sys.Fs.make_dir_all(to)?
+    let part = "$to/importing.db"
+    for tail in ["", "-wal", "-shm"] { if std.sys.Fs.exists("$part$tail")? { std.sys.Fs.remove("$part$tail")? } }
+    let notes: Vec<str> = []
+    provide { PastRows(old) } { provide { sql.sqlite.Open(part, busy_ms: 10000, trusted: true) } {
+        create_system_tables()?
+        create_deployment_tables()?
+        create_file_tables()?
+        create_job_table()?
+        create_account_tables()?
+        sql.tx_write() { mut t => provide { sql.InTx(t.id()) } {
+            copy_keys(mut notes)?
+            copy_accounts(from, mut notes)?
+            copy_deployments(mut notes)?
+            copy_documents(mut notes)?
+            copy_jobs(mut notes)?
+            copy_files(from, to, mut notes)?
+            settings_notes(mut notes)?
+        } }?
+    } }
+    // Only a finished copy gets the name that the server looks for.
+    std.sys.Fs.rename(part, "$to/pbvex.db")?
+    "${std.text.join(notes, "\n")}\n"
+}
+
+priv fn copy_keys(mut notes: Vec<str>) needs { Past, sql.Db } fails { Invalid, sql.Error } {
+    let rows = past_table("_pbvex_schemaState", ["id", "activeDeploymentId", "cursorKeyId", "cursorSecret", "cursorPreviousSecret", "idKeyId", "idSecret", "legacyIdSecret"])?
+    if rows.len() != 1 { return bad("the old database has no PBVex state. Start its server once, then try again")? }
+    let r = rows[0].clone()
+    if cell(r, "idSecret") == "" { return bad("the old server is too old. Start a newer PocketBase version of PBVex on the data once, then try again")? }
+    set_state("active", cell(r, "activeDeploymentId"))?
+    set_state("legacy_space", cell(r, "id"))?
+    set_state("cursor_key", "${whole(r, "cursorKeyId")}")?
+    set_state("cursor_secret", cell(r, "cursorSecret"))?
+    set_state("cursor_previous", cell(r, "cursorPreviousSecret"))?
+    set_state("id_key", "${whole(r, "idKeyId")}")?
+    set_state("id_secret", cell(r, "idSecret"))?
+    set_state("id_legacy", cell(r, "legacyIdSecret"))?
+    for k in past_table("_pbvex_storage_keyring", ["id", "keyId", "key", "createdAt", "expiresAt", "purpose"])? {
+        if cell(k, "purpose") != "url-signing" { continue }
+        let secret = b64url_decode(cell(k, "key").replace("+", "-").replace("/", "_").replace("=", "")) ?? bad("a file signing key in the old database is damaged")?
+        write_sql("INSERT INTO pbvex_url_keys (id, secret, created, expires) VALUES (?1, ?2, ?3, ?4)", [sql.text(cell(k, "keyId")), sql.text(std.text.to_hex(secret)), sql.int(moment(k, "createdAt")), sql.int(moment(k, "expiresAt"))])?
+    }
+}
+
+priv fn copy_accounts(from: str, mut notes: Vec<str>) needs { Past, sql.Db } fails { Invalid, sql.Error } {
+    let known: Vec<str> = ["id", "email", "emailVisibility", "verified", "password", "tokenKey", "created", "updated"]
+    write_sql("DELETE FROM pbvex_groups", [])?
+    for g in Past.rows("SELECT json_object('id', id, 'name', name, 'create', createRule, 'update', updateRule, 'delete', deleteRule, 'options', json(options), 'fields', json(fields)) AS v FROM _collections WHERE type = 'auth' ORDER BY id", [])? {
+        let name = cell(g, "name")
+        let options = if g.get("options") is .Some(o) { o.to_owned() } else { Json.object() }
+        if !(g.get("create") is .Some(.Null)) { options.set("createRule", Json.str(cell(g, "create"))) }
+        for (rule, given, what) in [("updateRule", "update", "change"), ("deleteRule", "delete", "delete")] {
+            let text: Option<str> = if g.get(given) is .Some(.Str(s)) { .Some(s.clone()) } else { .None }
+            options.set(rule, if text is .Some(s) { Json.str(s) } else { Json.Null })
+            if text is .Some(s) { if !known_own_rule(s) { notes.push("Note: accounts of $name can't $what themselves here, because this server doesn't know the rule for that: $s") } }
+        }
+        let fields: Vec<Json> = []
+        let parts = columns_of(known)
+        let extra = ""
+        for f in member_list(g, "fields") {
+            let field = cell(f, "name")
+            if known.contains(field) { continue }
+            fields.push(f.clone())
+            if extra != "" { extra.push(", ") }
+            let kind = cell(f, "type")
+            let many = (kind == "select" || kind == "file" || kind == "relation") && (f.num("maxSelect") ?? 1.0) > 1.0
+            let value = if kind == "bool" { "json(iif(${sql_name(field)}, 'true', 'false'))" } else if kind == "json" || kind == "geoPoint" || many { "json(${sql_name(field)})" } else { sql_name(field) }
+            extra.push("${sql_text(field)}, $value")
+            if kind == "file" { notes.push("Note: the files in the field \"$field\" of $name stay in $from/storage. This server doesn't serve them; use PBVex storage instead.") }
+        }
+        save_group(Group { id: cell(g, "id"), name: name.clone(), options, fields: .Arr(fields) })?
+        let after = ""
+        let count: u64 = 0
+        loop {
+            let rows = Past.rows("SELECT json_object('a', $parts, 'more', json_object($extra)) AS v FROM ${sql_name(name)} WHERE id > ?1 ORDER BY id LIMIT $COPY_CHUNK", [after.clone()])?
+            for r in rows {
+                let .Some(a) = r.get("a") else { continue }
+                let .Some(more) = r.get("more") else { continue }
+                after = cell(a, "id")
+                insert_account(cell(g, "id"), Account { id: after.clone(), email: cell(a, "email"), verified: whole(a, "verified"), visible: whole(a, "emailVisibility"), password: cell(a, "password"), token_key: cell(a, "tokenKey"), data: more.encode(), created: cell(a, "created"), updated: cell(a, "updated") })?
+                count += 1
+            }
+            if rows.len() < COPY_CHUNK { break }
+        }
+        notes.push("Copied $count accounts of $name")
+    }
+    for l in past_table("_externalAuths", ["id", "collectionRef", "recordRef", "provider", "providerId"])? {
+        write_sql("INSERT INTO pbvex_logins (grp, account, provider, provider_id) VALUES (?1, ?2, ?3, ?4)", [sql.text(cell(l, "collectionRef")), sql.text(cell(l, "recordRef")), sql.text(cell(l, "provider")), sql.text(cell(l, "providerId"))])?
+    }
+}
+
+priv fn copy_deployments(mut notes: Vec<str>) needs { Past, sql.Db } fails { Invalid, sql.Error } {
+    let ids = past_table("_pbvex_deployments", ["id"])?
+    for i in ids {
+        for d in Past.rows("SELECT json_object('id', deploymentId, 'manifest', json(manifest), 'bundle', bundle, 'hash', bundle_hash, 'size', bundle_size, 'created', created, 'activated', activatedAt, 'active', active) AS v FROM _pbvex_deployments WHERE id = ?1", [cell(i, "id")])? {
+            let .Some(manifest) = d.get("manifest") else { continue }
+            write_sql("INSERT INTO pbvex_deployments (id, manifest, bundle, hash, size, created, activated, active) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", [sql.text(cell(d, "id")), sql.text(manifest.encode()), sql.text(cell(d, "bundle")), sql.text(cell(d, "hash")), sql.int(whole(d, "size")), sql.int(moment(d, "created")), sql.int(moment(d, "activated")), sql.int(whole(d, "active"))])?
+        }
+    }
+    for m in past_table("_pbvex_migration_history", ["id", "migrationId", "checksum", "sourceSchemaHash", "targetSchemaHash", "deploymentId", "direction", "appliedAt"])? {
+        write_sql("INSERT INTO pbvex_migrations (migration, checksum, source, target, deployment, direction, applied) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", [sql.text(cell(m, "migrationId")), sql.text(cell(m, "checksum")), sql.text(cell(m, "sourceSchemaHash")), sql.text(cell(m, "targetSchemaHash")), sql.text(cell(m, "deploymentId")), sql.text(cell(m, "direction")), sql.int(moment(m, "appliedAt"))])?
+    }
+    notes.push("Copied ${ids.len()} deployments")
+}
+
+@derive(sql.Row)
+priv struct ActiveManifest { manifest: str }
+
+priv fn copy_documents(mut notes: Vec<str>) needs { Past, sql.Db } fails { Invalid, sql.Error } {
+    // The schemas in use, by namespace.
+    let schemas: Map<str, Json> = Map.new()
+    for row in sql.query_as<ActiveManifest>("SELECT manifest FROM pbvex_deployments WHERE active = 1", [])? {
+        let m = Manifest.parse(Json.parse(row.manifest)?)?
+        schemas.insert(ROOT_NAMESPACE.clone(), m.schema.clone())
+        for x in m.mounts { schemas.insert(x.space.clone(), x.schema.clone()) }
+    }
+    // Which component a table belongs to, and what it is called there.
+    let owner: Map<str, (str, str)> = Map.new()
+    for c in Past.rows("SELECT json_object('space', name, 'meta', json(metadata)) AS v FROM _pbvex_components", [])? {
+        if c.get("meta") is .Some(meta) { if meta.get("collections") is .Some(.Obj(members)) {
+            for x in members { if x.value is .Str(physical) { owner.insert(physical.clone(), (cell(c, "space"), x.key.clone())) } }
+        } }
+    }
+    for t in Past.rows("SELECT json_object('name', name) AS v FROM _collections WHERE type = 'base' AND fields LIKE '%\"_pbvex_data\"%' ORDER BY name", [])? {
+        let physical = cell(t, "name")
+        let space: str = ROOT_NAMESPACE.clone()
+        let logical = physical.clone()
+        if owner.get_view(physical) is .Some(o) { space = o.0.clone(); logical = o.1.clone() }
+        let bare = Json.object().with("tableName", Json.str(logical))
+        let shape = bare.clone()
+        if schemas.get_view(space) is .Some(s) { if schema_table(s, logical) is .Some(found) { shape = found.to_owned() } }
+        reshape_table(space, bare)?
+        let name = physical_name(space, logical)
+        let after = ""
+        let count: u64 = 0
+        loop {
+            let rows = Past.rows("SELECT json_object('id', id, 'created', created, 'data', _pbvex_data, 'ord', _pbvex_order) AS v FROM ${sql_name(physical)} WHERE id > ?1 ORDER BY id LIMIT $COPY_CHUNK", [after.clone()])?
+            for r in rows {
+                after = cell(r, "id")
+                let ord = cell(r, "ord")
+                if ord == "" || ord == "null" { return bad("the table $logical has no sort keys yet. Start a newer PocketBase version of PBVex on the data once, then try again")? }
+                write_sql("INSERT INTO ${sql_name(name)} (id, created, data, ord) VALUES (?1, ?2, ?3, ?4)", [sql.text(after), sql.text(cell(r, "created")), sql.text(cell(r, "data")), sql.text(ord)])?
+                count += 1
+            }
+            if rows.len() < COPY_CHUNK { break }
+        }
+        // Adding the indexes last is quicker than keeping them up to date.
+        reshape_table(space, shape)?
+        notes.push("Copied $count documents of ${if space == ROOT_NAMESPACE { logical.clone() } else { "$logical in a component" }}")
+    }
+}
+
+priv fn copy_jobs(mut notes: Vec<str>) needs { Past, sql.Db } fails { Invalid, sql.Error } {
+    let count: u64 = 0
+    for j in Past.rows("SELECT json_object('id', id, 'status', status, 'deployment', deploymentId, 'payload', json(payload), 'result', json(result), 'metadata', json(metadata), 'error', error, 'due', scheduledAt, 'started', started, 'finished', finished, 'attempts', attempts) AS v FROM _pbvex_jobs WHERE type = 'scheduled' ORDER BY id", [])? {
+        let .Some(p) = j.get("payload") else { continue }
+        // A job that was running when the old server stopped runs again, as it would have there.
+        let status: str = if cell(j, "status") == "running" { "pending" } else { cell(j, "status") }
+        let args: str = if p.get("args") is .Some(a) { a.encode() } else { "null" }
+        let result: str = if j.get("result") is .Some(r) { r.encode() } else { "null" }
+        let metadata: str = if j.get("metadata") is .Some(m) { m.encode() } else { "null" }
+        write_sql("INSERT INTO pbvex_jobs (id, deployment, function, bundle, args, owner, status, due, started, finished, attempts, result, error, metadata) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)", [sql.text(cell(j, "id")), sql.text(cell(j, "deployment")), sql.text(cell(p, "functionName")), sql.text(cell(p, "bundleHash")), sql.text(args), sql.text(cell(p, "ownerNamespace")), sql.text(status), sql.int(moment(j, "due")), sql.int(moment(j, "started")), sql.int(moment(j, "finished")), sql.int(whole(j, "attempts")), sql.text(result), sql.text(cell(j, "error")), sql.text(metadata)])?
+        count += 1
+    }
+    notes.push("Copied $count jobs")
+}
+
+priv fn copy_files(from: str, to: str, mut notes: Vec<str>) needs { Past, sql.Db, std.sys.Fs } fails { Invalid, sql.Error, std.sys.IoError } {
+    let count: u64 = 0
+    let missing: u64 = 0
+    for f in past_table("_pbvex_storage_files", ["id", "storageId", "sha256", "size", "contentType", "filename", "createdBy", "publicToken", "metadata", "created", "fileKey", "status"])? {
+        if cell(f, "status") != "active" { continue }
+        let id = cell(f, "storageId")
+        let key = cell(f, "fileKey")
+        if !storage_id_ok(id) || key.contains("..") || key.starts_with("/") { return bad("a stored file in the old database has a damaged name")? }
+        let metadata = cell(f, "metadata")
+        write_sql("INSERT INTO pbvex_files (id, sha256, size, content_type, name, created_by, public_token, metadata, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", [sql.text(id), sql.text(cell(f, "sha256")), sql.int(whole(f, "size")), sql.text(cell(f, "contentType")), sql.text(cell(f, "filename")), sql.text(cell(f, "createdBy")), sql.text(cell(f, "publicToken")), sql.text(if metadata == "null" { "" } else { metadata }), sql.text(cell(f, "created"))])?
+        if !std.sys.Fs.exists("$from/storage/$key")? { missing += 1; continue }
+        std.sys.Fs.make_dir_all("$to/files/$id")?
+        let _ = std.sys.Fs.copy_file("$from/storage/$key", "$to/files/$id/blob")?
+        count += 1
+    }
+    for t in past_table("_pbvex_storage_tokens", ["id", "token", "storageId", "expiresAt", "createdBy", "maxSize", "allowedTypes", "policy", "consumed"])? {
+        let policy = cell(t, "policy")
+        write_sql("INSERT INTO pbvex_upload_tokens (hash, file, expires, created_by, max_size, types, policy, consumed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", [sql.text(cell(t, "token")), sql.text(cell(t, "storageId")), sql.int(moment(t, "expiresAt")), sql.text(cell(t, "createdBy")), sql.int(whole(t, "maxSize")), sql.text(cell(t, "allowedTypes")), sql.text(if policy == "null" { "" } else { policy }), sql.int(whole(t, "consumed"))])?
+    }
+    notes.push("Copied $count files")
+    if missing > 0 { notes.push("Note: $missing files are not in $from/storage. If they are in an S3 bucket, start the server with the same bucket settings and they work as before.") }
+}
+
+/// What the old server kept in its settings page and this one takes from flags and variables.
+priv fn settings_notes(mut notes: Vec<str>) needs { Past } fails { Invalid } {
+    let rows = Past.rows("SELECT json_object('v', CAST(value AS TEXT)) AS v FROM _params WHERE id = 'settings'", [])?
+    if rows.len() == 0 { return }
+    let s = Json.parse(cell(rows[0], "v")) catch { _ => { notes.push("Note: the old settings are encrypted and were not read. Set mail and S3 with variables."); return } }
+    if s.get("smtp") is .Some(m) { if m.get("enabled") is .Some(.Bool(true)) { notes.push("Note: the old server sent mail through ${cell(m, "host")}:${whole(m, "port")} as ${cell(m, "username")}. Set PBVEX_SMTP_HOST, PBVEX_SMTP_PORT, PBVEX_SMTP_USERNAME and PBVEX_SMTP_PASSWORD.") } }
+    if s.get("s3") is .Some(b) { if b.get("enabled") is .Some(.Bool(true)) { notes.push("Note: the old server kept files in the bucket ${cell(b, "bucket")}. Set the PBVEX_HOST_STORAGE_S3 variables.") } }
+    if s.get("meta") is .Some(m) {
+        let url = cell(m, "appURL")
+        if url != "" && !url.contains("localhost") { notes.push("Note: the old server's public address was $url. Pass it with --appUrl.") }
+    }
+    if Past.rows("SELECT json_object('n', name) AS v FROM _collections WHERE type <> 'auth' AND system = 0 AND fields NOT LIKE '%\"_pbvex_data\"%'", [])?.len() > 0 { notes.push("Note: the old database also has collections that PBVex didn't make. They were not copied.") }
+}

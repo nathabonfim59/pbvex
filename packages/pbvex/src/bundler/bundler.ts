@@ -5,7 +5,8 @@ import { existsSync } from 'node:fs';
 import { createContext, runInNewContext } from 'node:vm';
 import type { DeploymentArtifact, ModuleEntry } from './manifest.js';
 import { createArtifact, createMigrationDescriptors } from './manifest.js';
-import { validateImports, resolveRelativeModule } from './importValidator.js';
+import { validateImports, resolveRelativeModule, generatedModuleName, type GeneratedModuleName } from './importValidator.js';
+import { generateApiTs, generateDataModelTs, generateServerTs } from '../codegen/codegen.js';
 import { resolveRuntimePath } from './runtimeResolver.js';
 import { DERIVE_FUNCTION_NAME_JS } from './functionName.js';
 import type { CronJobsDefinition, FunctionDefinition, MigrationDefinition, SchemaDefinition } from '../runtime/server.js';
@@ -105,7 +106,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
 
     const resolvedImports = imports.map((imp) => ({
       ...imp,
-      resolvedSpecifier: imp.specifier.startsWith('.') ? resolveRelativeModule(absolutePath, imp.specifier, options.rootDir) : imp.specifier,
+      resolvedSpecifier: imp.specifier.startsWith('.') ? resolveRelativeModule(absolutePath, imp.specifier, options.rootDir, options.entryDir) : imp.specifier,
     }));
 
     const exports = findExportedNames(sourceFile);
@@ -142,98 +143,19 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
   }
 
   try {
-    const { moduleBundle, modules: evaluatedModules } = await buildBundle(options.rootDir, modulePaths, 'PBVEX_MODULES');
+    const entryDir = options.entryDir ?? 'pbvex';
+    const generated = await generateModules(options.rootDir, entryDir, modulePaths, modules, emailTemplates?.map((entry) => entry.name));
+    const { moduleBundle, modules: evaluatedModules } = await buildBundle(options.rootDir, entryDir, modulePaths, 'PBVEX_MODULES', generated);
     const { moduleBundle: migrationBundle, modules: evaluatedMigrationModules } = await buildBundle(
       options.rootDir,
+      entryDir,
       migrationModulePaths,
       'PBVEX_MIGRATION_MODULES',
+      generated,
     );
 
-    const functions: FunctionDefinition<any, any, any>[] = [];
-    const componentSources = new Map<ComponentDefinitionWithKind, string>();
-    let app: AppDefinition | undefined;
-    let schema: SchemaDefinition | undefined;
-    let cronJobsDefinition: CronJobsDefinition | undefined;
-    const migrations: MigrationDefinition[] = [];
-
-    for (const [modulePath, exports] of Object.entries(evaluatedModules)) {
-      for (const [exportName, value] of Object.entries(exports)) {
-        if (isSchemaDefinition(value) && !schema) {
-          schema = value as SchemaDefinition;
-        }
-        if (isFunctionDefinition(value)) {
-          const fn = value as FunctionDefinition<any, any, any>;
-          fn.modulePath = modulePath;
-          fn.exportName = exportName;
-          functions.push(fn);
-        }
-        if (isComponentDefinition(value)) {
-          const c = value as ComponentDefinitionWithKind;
-          componentSources.set(c, modulePath);
-        }
-        if (isAppDefinition(value) && !app) {
-          app = value as AppDefinition;
-        }
-        if (isCronJobsDefinition(value)) {
-          if (modulePath !== `${options.entryDir ?? 'pbvex'}/crons.ts` || exportName !== 'default') {
-            throw new Error('Recurring jobs must be the default export of pbvex/crons.ts');
-          }
-          if (cronJobsDefinition) throw new Error('Only one pbvex/crons.ts definition is allowed');
-          cronJobsDefinition = value;
-        }
-      }
-    }
-
-    for (const [modulePath, exports] of Object.entries(evaluatedMigrationModules)) {
-      for (const [exportName, value] of Object.entries(exports)) {
-        if (!isMigrationDefinition(value)) continue;
-        migrations.push({ ...value, modulePath, exportName });
-      }
-    }
-
-    const normalized = new Map<ComponentDefinitionWithKind, ComponentDefinitionWithKind>();
-    const normalizeComponent = (component: ComponentDefinitionWithKind): ComponentDefinitionWithKind => {
-      const existing = normalized.get(component);
-      if (existing) return existing;
-      const sourceModulePath = componentSources.get(component) ?? component.sourceModulePath;
-      const sourceRoot = componentRootDir(sourceModulePath ?? '');
-      const inferredModulePaths = functions
-        .filter((fn) => fn.component === component)
-        .map((fn) => relativeModulePath(sourceRoot, fn.modulePath))
-        .filter((modulePath) => modulePath.length > 0);
-      const modulePaths = component.modulePaths.length > 0
-        ? [...component.modulePaths]
-        : Array.from(new Set(inferredModulePaths)).sort();
-      const clone: ComponentDefinitionWithKind = {
-        ...component,
-        modulePaths,
-        sourceModulePath,
-        dependencies: undefined,
-      };
-      normalized.set(component, clone);
-      Object.freeze(modulePaths);
-      clone.dependencies = component.dependencies?.map(normalizeComponent);
-      if (clone.dependencies) Object.freeze(clone.dependencies);
-      return Object.freeze(clone);
-    };
-    const normalizeMount = (mount: ComponentMountDefinition): ComponentMountDefinition => Object.freeze({
-      ...mount,
-      component: normalizeComponent(mount.component),
-      children: mount.children?.map(normalizeMount),
-    });
-    const components = Array.from(componentSources.keys(), normalizeComponent);
-    for (const fn of functions) {
-      if (fn.component) {
-        const owner = normalized.get(fn.component as ComponentDefinitionWithKind);
-        if (!owner) throw new Error(`Component function ${fn.modulePath}#${fn.exportName} has no exported component definition`);
-        fn.component = owner as any;
-      }
-    }
-    if (app) {
-      app = Object.freeze({ ...app, components: app.components.map(normalizeMount) });
-    }
-
-    const materialized = materializeMountedComponents(functions, components, app, modules);
+    const { functions, components, app, schema, cronJobsDefinition, migrations, materialized } =
+      collectDefinitions(evaluatedModules, evaluatedMigrationModules, modules, entryDir);
     const migrationDescriptors = await createMigrationDescriptors(migrations, modules);
     const bundleCode = moduleBundle + '\n' + buildRegistrationCode(materialized.registrations) +
       (migrationDescriptors.length ? `\n${migrationBundle}\n${buildMigrationRegistrationCode(migrationDescriptors)}` : '');
@@ -270,6 +192,141 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
     };
   }
 }
+
+/** Finds what the evaluated modules export and mounts the functions of components. */
+function collectDefinitions(
+  evaluatedModules: EvaluatedModules,
+  evaluatedMigrationModules: EvaluatedModules,
+  modules: ModuleEntry[],
+  entryDir: string,
+) {
+  const functions: FunctionDefinition<any, any, any>[] = [];
+  const componentSources = new Map<ComponentDefinitionWithKind, string>();
+  let app: AppDefinition | undefined;
+  let schema: SchemaDefinition | undefined;
+  let cronJobsDefinition: CronJobsDefinition | undefined;
+  const migrations: MigrationDefinition[] = [];
+
+  for (const [modulePath, exports] of Object.entries(evaluatedModules)) {
+    for (const [exportName, value] of Object.entries(exports)) {
+      if (isSchemaDefinition(value) && !schema) {
+        schema = value as SchemaDefinition;
+      }
+      if (isFunctionDefinition(value)) {
+        const fn = value as FunctionDefinition<any, any, any>;
+        fn.modulePath = modulePath;
+        fn.exportName = exportName;
+        functions.push(fn);
+      }
+      if (isComponentDefinition(value)) {
+        const c = value as ComponentDefinitionWithKind;
+        componentSources.set(c, modulePath);
+      }
+      if (isAppDefinition(value) && !app) {
+        app = value as AppDefinition;
+      }
+      if (isCronJobsDefinition(value)) {
+        if (modulePath !== `${entryDir}/crons.ts` || exportName !== 'default') {
+          throw new Error('Recurring jobs must be the default export of pbvex/crons.ts');
+        }
+        if (cronJobsDefinition) throw new Error('Only one pbvex/crons.ts definition is allowed');
+        cronJobsDefinition = value;
+      }
+    }
+  }
+
+  for (const [modulePath, exports] of Object.entries(evaluatedMigrationModules)) {
+    for (const [exportName, value] of Object.entries(exports)) {
+      if (!isMigrationDefinition(value)) continue;
+      migrations.push({ ...value, modulePath, exportName });
+    }
+  }
+
+  const normalized = new Map<ComponentDefinitionWithKind, ComponentDefinitionWithKind>();
+  const normalizeComponent = (component: ComponentDefinitionWithKind): ComponentDefinitionWithKind => {
+    const existing = normalized.get(component);
+    if (existing) return existing;
+    const sourceModulePath = componentSources.get(component) ?? component.sourceModulePath;
+    const sourceRoot = componentRootDir(sourceModulePath ?? '');
+    const inferredModulePaths = functions
+      .filter((fn) => fn.component === component)
+      .map((fn) => relativeModulePath(sourceRoot, fn.modulePath))
+      .filter((modulePath) => modulePath.length > 0);
+    const modulePaths = component.modulePaths.length > 0
+      ? [...component.modulePaths]
+      : Array.from(new Set(inferredModulePaths)).sort();
+    const clone: ComponentDefinitionWithKind = {
+      ...component,
+      modulePaths,
+      sourceModulePath,
+      dependencies: undefined,
+    };
+    normalized.set(component, clone);
+    Object.freeze(modulePaths);
+    clone.dependencies = component.dependencies?.map(normalizeComponent);
+    if (clone.dependencies) Object.freeze(clone.dependencies);
+    return Object.freeze(clone);
+  };
+  const normalizeMount = (mount: ComponentMountDefinition): ComponentMountDefinition => Object.freeze({
+    ...mount,
+    component: normalizeComponent(mount.component),
+    children: mount.children?.map(normalizeMount),
+  });
+  const components = Array.from(componentSources.keys(), normalizeComponent);
+  for (const fn of functions) {
+    if (fn.component) {
+      const owner = normalized.get(fn.component as ComponentDefinitionWithKind);
+      if (!owner) throw new Error(`Component function ${fn.modulePath}#${fn.exportName} has no exported component definition`);
+      fn.component = owner as any;
+    }
+  }
+  if (app) {
+    app = Object.freeze({ ...app, components: app.components.map(normalizeMount) });
+  }
+
+  const materialized = materializeMountedComponents(functions, components, app, modules);
+  return { functions, components, app, schema, cronJobsDefinition, migrations, materialized };
+}
+
+/**
+ * Writes `_generated` in memory from the current sources, so a bundle never depends on whether codegen has
+ * run before, nor on what it left behind. The functions have to be evaluated to find their types; for that
+ * their own generated imports are replaced by stand-ins. Recurring jobs read their targets while they load
+ * and define no functions, so they wait for the real references.
+ */
+async function generateModules(
+  rootDir: string,
+  entryDir: string,
+  modulePaths: string[],
+  modules: ModuleEntry[],
+  emailTemplateNames: string[] | undefined,
+): Promise<GeneratedModules> {
+  const standIns: GeneratedModules = { api: STAND_IN_API, dataModel: 'export {};', server: generateServerTs() };
+  const { modules: evaluated } = await buildBundle(
+    rootDir,
+    entryDir,
+    modulePaths.filter((modulePath) => modulePath !== `${entryDir}/crons.ts`),
+    'PBVEX_MODULES',
+    standIns,
+  );
+  const { materialized, schema } = collectDefinitions(evaluated, {}, modules, entryDir);
+  return {
+    api: generateApiTs(materialized.functions),
+    dataModel: generateDataModelTs(schema),
+    server: generateServerTs(emailTemplateNames),
+  };
+}
+
+type EvaluatedModules = Record<string, Record<string, unknown>>;
+type GeneratedModules = Record<GeneratedModuleName, string>;
+
+/** References that can be read to any depth, for modules that keep one in a constant. */
+const STAND_IN_API = `const reference = () => new Proxy({}, {
+  get: (_, key) => typeof key === 'symbol' ? undefined : key.startsWith('_') ? '' : reference(),
+});
+export const api = reference();
+export const internal = reference();
+`;
 
 function findExportedNames(sourceFile: ts.SourceFile): string[] {
   const names: string[] = [];
@@ -457,14 +514,17 @@ function buildMigrationRegistrationCode(descriptors: import('@pbvex/protocol').M
 
 async function buildBundle(
   rootDir: string,
+  entryDir: string,
   modulePaths: string[],
   globalName: string,
-): Promise<{ moduleBundle: string; modules: Record<string, Record<string, unknown>> }> {
+  generated: GeneratedModules,
+): Promise<{ moduleBundle: string; modules: EvaluatedModules }> {
   if (modulePaths.length === 0) {
     return { moduleBundle: '', modules: {} };
   }
 
   const { build } = await import('esbuild');
+  const entryRoot = path.resolve(rootDir, entryDir);
 
   const imports: string[] = [];
   const entries: string[] = [];
@@ -500,7 +560,15 @@ async function buildBundle(
             if (args.path === 'pbvex/values') {
               return { path: resolveRuntimePath('values') };
             }
+            if (args.path.startsWith('.')) {
+              const name = generatedModuleName(path.resolve(args.resolveDir, args.path), entryRoot);
+              if (name) return { path: path.join(entryRoot, '_generated', `${name}.ts`) };
+            }
             return undefined;
+          });
+          build.onLoad({ filter: /[\\/]_generated[\\/]\w+\.ts$/ }, (args) => {
+            const name = generatedModuleName(args.path, entryRoot);
+            return name && { contents: generated[name], loader: 'ts', resolveDir: path.dirname(args.path) };
           });
         },
       },

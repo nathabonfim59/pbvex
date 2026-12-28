@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createPocketBaseMigrationScaffold, migrationSlug } from '../src/migrations/pocketbaseScaffold.js';
-import { createSchemaMigrationScaffold } from '../src/migrations/schemaScaffold.js';
+import { pocketBaseMigrationsWarning } from '../src/migrations/pocketbase.js';
+import { createSchemaMigrationScaffold, migrationSlug } from '../src/migrations/schemaScaffold.js';
 
 describe('migration scaffolding', () => {
   let rootDir: string | undefined;
@@ -19,24 +19,14 @@ describe('migration scaffolding', () => {
     expect(() => migrationSlug('../../')).toThrow(/letter or number/);
   });
 
-  it('writes a typed migration without replacing an existing scaffold', async () => {
+  it('warns about PocketBase migrations, which this server never runs', async () => {
     rootDir = await mkdtemp(path.join(tmpdir(), 'pbvex-migration-'));
-    const options = {
-      rootDir,
-      name: 'Create Users',
-      pocketBaseTypes: 'declare function migrate(up: (app: unknown) => void, down: (app: unknown) => void): void;\n',
-      now: new Date('2026-07-18T12:00:00Z'),
-    };
+    expect(pocketBaseMigrationsWarning(rootDir)).toBeUndefined();
+    expect(pocketBaseMigrationsWarning(rootDir, 'custom')).toContain('0 migration(s) in custom will not run');
 
-    const result = await createPocketBaseMigrationScaffold(options);
-    expect(path.basename(result.migrationPath)).toBe('1784376000_create_users.js');
-    expect(await readFile(result.migrationPath, 'utf8')).toContain('../_generated/pocketbase.d.ts');
-    expect(await readFile(result.typesPath, 'utf8')).toContain('declare function migrate');
-    expect(JSON.parse(await readFile(result.tsconfigPath, 'utf8'))).toMatchObject({
-      compilerOptions: { allowJs: true, checkJs: true, strict: true },
-      include: ['*.js'],
-    });
-    await expect(createPocketBaseMigrationScaffold(options)).rejects.toThrow(/already exists/);
+    await mkdir(path.join(rootDir, 'pbvex', 'pocketbaseMigrations'), { recursive: true });
+    await writeFile(path.join(rootDir, 'pbvex', 'pocketbaseMigrations', '1_users.js'), 'migrate(() => {});');
+    expect(pocketBaseMigrationsWarning(rootDir)).toContain('1 migration(s) in pbvex/pocketbaseMigrations will not run');
   });
 
   it('writes a typed PBVex migration from table descriptors', async () => {

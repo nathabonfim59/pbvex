@@ -1,0 +1,84 @@
+namespace pbvex
+
+priv fn test_scope(keys: KeyRing) -> Scope fails { Invalid } {
+    let schema = Json.parse(r###"{"tables":[{"tableName":"items","fields":{"name":{"type":"string"},"rank":{"type":"number"},"note":{"type":"optional","validator":{"type":"string"}},"next":{"type":"optional","validator":{"type":"id","tableName":"items"}}},"indexes":[{"name":"by_rank","fields":["rank"]},{"name":"by_name_rank","fields":["name","rank"]}]}]}"###)?
+    Scope { deployment: "d1", space: ROOT_NAMESPACE, schema, keys: keys.clone(), writable: true, function: "items:list", args: Json.object(), max_bytes: 1000000 }
+}
+
+priv fn item(name: str, rank: i64) -> Json { Json.object().with("name", Json.str(name)).with("rank", Json.int(rank)) }
+
+priv fn ask(s: Scope, q: str) -> Json needs { sql.Db } fails { Invalid } { Json.parse(s.query(Json.parse(q)?)?)? }
+
+priv fn names(list: Json) -> str {
+    let out: Vec<str> = []
+    if list is .Arr(items) { for x in items { out.push("${x.text("name") ?? "?"}${(x.num("rank") ?? 0.0).to_i64()}") } }
+    std.text.join(out, " ")
+}
+
+priv fn page_names(j: Json) -> str { if j.get("page") is .Some(list) { names(list) } else { "none" } }
+
+priv fn refused(s: Scope, q: str) -> str needs { sql.Db } {
+    ask(s, q) catch { Invalid { message } => { return message.clone() } }
+    "accepted"
+}
+
+test "documents are stored, queried and paged" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        create_system_tables()?
+        let keys = load_keys()?
+        assert(load_keys()?.id == keys.id)
+        let s = test_scope(keys)?
+        let table = schema_table(s.schema, "items") ?? return
+        reshape_table(s.space, table)?
+        reshape_table(s.space, table)?
+        let ids: Vec<str> = []
+        for i in 0..5 { ids.push(s.insert("items", item(if i % 2 == 0 { "a" } else { "b" }, i.to_i64()))?) }
+        s.update(ids[4], Json.object().with("note", Json.str("x\"y")), false)?
+        assert((Json.parse(s.get(ids[4])?)?.text("note") ?? "") == "x\"y")
+        assert((Json.parse(s.get(ids[4])?)?.text("_id") ?? "") == ids[4])
+        assert(names(ask(s, r###"{"table":"items","index":{"name":"by_rank","range":[{"op":"gt","field":"rank","value":1},{"op":"lte","field":"rank","value":3}]},"order":"desc","take":"all"}"###)?) == "b3 a2")
+        assert(names(ask(s, r###"{"table":"items","index":{"name":"by_rank"},"filter":{"op":"eq","args":[{"op":"mod","args":[{"op":"field","field":"rank"},{"op":"literal","value":2}]},{"op":"literal","value":1}]},"take":"all"}"###)?) == "b1 b3")
+        assert(names(ask(s, r###"{"table":"items","filter":{"op":"eq","args":[{"op":"field","field":"note"},{"op":"literal","value":"x\"y"}]},"take":1}"###)?) == "a4")
+        // Three pages of one index, the later ones asked for through the cursor.
+        let first = ask(s, r###"{"table":"items","index":{"name":"by_name_rank","range":[{"op":"eq","field":"name","value":"a"}]},"page":{"size":2,"cursor":null}}"###)?
+        assert(page_names(first) == "a0 a2")
+        let token = first.text("continueCursor") ?? ""
+        let q = "{\"table\":\"items\",\"index\":{\"name\":\"by_name_rank\",\"range\":[{\"op\":\"eq\",\"field\":\"name\",\"value\":\"a\"}]},\"page\":{\"size\":2,\"cursor\":\"$token\"}}"
+        let second = ask(s, q)?
+        assert(page_names(second) == "a4")
+        assert(second.get("isDone") is .Some(.Bool(true)))
+        assert(refused(s, q.replace("\"size\":2", "\"size\":3")) == "invalid cursor")
+        assert(refused(s, r###"{"table":"items","index":{"name":"by_name_rank","range":[{"op":"eq","field":"rank","value":1}]},"take":"all"}"###) == "invalid index field order")
+        assert(refused(s, r###"{"table":"nope","take":"all"}"###) == "invalid table")
+        s.delete(ids[0])?
+        assert(s.get(ids[0])? == "null")
+        assert(s.normalize_id("items", "junk")? is .Null)
+    } }
+}
+
+priv fn ranks(s: Scope, op: str, by: str, want: str) -> str needs { sql.Db } fails { Invalid } {
+    names(ask(s, "{\"table\":\"items\",\"index\":{\"name\":\"by_rank\"},\"filter\":{\"op\":\"eq\",\"args\":[{\"op\":\"$op\",\"args\":[{\"op\":\"field\",\"field\":\"rank\"},{\"op\":\"literal\",\"value\":$by}]},{\"op\":\"literal\",\"value\":$want}]},\"take\":\"all\"}")?)
+}
+
+test "filters calculate like JavaScript" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        create_system_tables()?
+        let s = test_scope(load_keys()?)?
+        reshape_table(s.space, schema_table(s.schema, "items") ?? return)?
+        for n in [-7i64, -6, 5, 7] { let _ = s.insert("items", item("n", n))? }
+        assert(ranks(s, "div", "2", "3.5")? == "n7")
+        assert(ranks(s, "div", "2", "3")? == "")
+        assert(ranks(s, "div", "2", "-3.5")? == "n-7")
+        assert(ranks(s, "mod", "2", "-1")? == "n-7")
+        assert(ranks(s, "mod", "2", "1")? == "n5 n7")
+        assert(ranks(s, "mod", "-2", "1")? == "n5 n7")
+        assert(ranks(s, "mod", "2.5", "2")? == "n7")
+        assert(ranks(s, "mod", "2.5", "-1")? == "n-6")
+    } }
+}
+
+test "stamps go both ways" {
+    assert(stamp(1798365600123) == "2026-12-27 10:00:00.123Z")
+    assert(parse_stamp("2026-12-27 10:00:00.123Z") == .Some(1798365600123))
+    assert(iso_ms(-1) == "1969-12-31T23:59:59.999Z")
+}

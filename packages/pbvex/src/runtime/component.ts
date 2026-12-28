@@ -86,7 +86,7 @@ export function defineComponent<
   InArgs = Args,
 >(options: {
   modulePaths?: string[];
-  schema?: SchemaDefinition;
+  schema?: SchemaDefinition<any>;
   args?: Validator<Args, InArgs>;
   env?: Env;
   dependencies?: TypedComponent[];

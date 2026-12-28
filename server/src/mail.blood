@@ -1,0 +1,133 @@
+/// `ctx.email.send`: messages rendered from the templates of a deployment.
+namespace pbvex
+
+pub struct Address { pub name: str, pub address: str }
+
+pub struct Mail {
+    pub from: Address
+    pub to: Vec<Address>
+    pub cc: Vec<Address>
+    pub bcc: Vec<Address>
+    pub subject: str
+    pub text: str
+    pub html: str
+}
+
+pub shareable service Mailer { fn send(m: Mail) fails { Invalid } }
+
+pub layer NoMail: Mailer { fn send(_m: Mail) fails { Invalid } { fail Invalid { message: "email is not configured" } } }
+
+pub fn send_email(templates: Vec<EmailTemplate>, options: Json) needs { Mailer, Site } fails { Invalid } {
+    if !(options is .Obj(_)) { return bad("email.send expects an options object")? }
+    if templates.len() == 0 { return bad("deployment has no application email templates")? }
+    let name = options.text("template") ?? ""
+    let at = templates.len()
+    for i in 0..templates.len() { if templates[i].name == name { at = i } }
+    if at == templates.len() { return bad("unknown email template \"$name\"")? }
+    let vars = email_vars(options)?
+    let subject = render(templates[at].subject, vars, false)?
+    if subject.contains("\r") || subject.contains("\n") || subject.len() > 998 { return bad("rendered email subject is invalid")? }
+    let text = render(templates[at].text, vars, false)?
+    let html = render(templates[at].html, vars, true)?
+    let to = recipients(options, "to") catch { Invalid { .. } => bad("email.to: at least one valid recipient is required")? }
+    if to.len() == 0 { return bad("email.to: at least one valid recipient is required")? }
+    let cc = recipients(options, "cc")?
+    let bcc = recipients(options, "bcc")?
+    if to.len() + cc.len() + bcc.len() > 50 { return bad("email recipient limit exceeded")? }
+    let s = Site.settings()
+    Mailer.send(Mail { from: Address { name: s.sender_name.clone(), address: s.sender_address.clone() }, to, cc, bcc, subject, text, html })?
+}
+
+priv fn email_vars(options: Json) -> Json fails { Invalid } {
+    let out = Json.object()
+    let .Some(raw) = options.get("variables") else { return out }
+    if raw is .Null { return out }
+    let .Obj(members) = raw else { return bad("email variables must be an object with at most 64 fields")? }
+    if members.len() > 64 { return bad("email variables must be an object with at most 64 fields")? }
+    for m in members {
+        if !variable_name_ok(m.key) { return bad("invalid email variable \"${m.key}\"")? }
+        let text: str = match m.value {
+            .Null => "",
+            .Str(s) => s.clone(),
+            .Bool(b) => if b { "true" } else { "false" },
+            .Num(_) => m.value.encode(),
+            _ => bad("invalid email variable \"${m.key}\"")?,
+        }
+        if text.len() > 65536 { return bad("email variable \"${m.key}\" is too large")? }
+        out.set(m.key, Json.str(text))
+    }
+    out
+}
+
+priv fn variable_name_ok(name: str) -> bool {
+    if name.len() == 0 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if !(letter || (i > 0 && c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+priv fn render(source: str, vars: Json, escape: bool) -> str fails { Invalid } {
+    let out = ""
+    let at: u64 = 0
+    while at < source.len() {
+        let open = source.find_from("{{", at) ?? source.len()
+        out.push(source[at..open])
+        if open == source.len() { break }
+        let close = source.find_from("}}", open) ?? source.len()
+        let name: str = if close < source.len() { source[open + 2..close].trim().clone() } else { "" }
+        if !variable_name_ok(name) {
+            out.push("{{")
+            at = open + 2
+            continue
+        }
+        let value = vars.text(name) ?? bad("missing email variable \"$name\"")?
+        out.push(if escape { escape_html(value) } else { value })
+        at = close + 2
+    }
+    if out.len() > 262144 { return bad("rendered email body is too large")? }
+    out
+}
+
+pub fn escape_html(s: str) -> str { s.replace("&", "&amp;").replace("'", "&#39;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&#34;") }
+
+priv fn recipients(options: Json, field: str) -> Vec<Address> fails { Invalid } {
+    let out: Vec<Address> = []
+    let .Some(raw) = options.get(field) else { return out }
+    match raw {
+        .Null => {},
+        .Str(s) => out.push(parse_address(s) ?? bad("email.$field: invalid recipient")?),
+        .Arr(items) => {
+            for x in items {
+                let .Str(s) = x else { return bad("email.$field: invalid recipient")? }
+                out.push(parse_address(s) ?? bad("email.$field: invalid recipient")?)
+            }
+        },
+        _ => { return bad("email.$field: invalid recipient")? },
+    }
+    out
+}
+
+/// Reads `user@host` or `Name <user@host>`.
+pub fn parse_address(text: str) -> Option<Address> {
+    if text.len() > 998 || text.contains("\r") || text.contains("\n") { return .None }
+    let s = text.trim().clone()
+    let name = ""
+    let address = s.clone()
+    if s.ends_with(">") {
+        let open = s.find("<") ?? return .None
+        name = s[0..open].trim().clone()
+        if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") { name = s[1..open].trim().clone(); name = name[0..name.len() - 1].clone() }
+        address = s[open + 1..s.len() - 1].clone()
+    }
+    let sign = address.find("@") ?? return .None
+    let host = address[sign + 1..address.len()].clone()
+    if sign == 0 || host.len() == 0 || host.contains("@") || host.starts_with(".") || host.ends_with(".") || host.contains("..") { return .None }
+    for i in 0..address.len() {
+        let c = address.byte(i)
+        if c <= ' ' || c == 127 || byte_in(c, "<>()[],;:\\\"") { return .None }
+    }
+    .Some(Address { name, address })
+}

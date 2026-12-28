@@ -1,0 +1,211 @@
+/// The admin API for tables and their documents.
+namespace pbvex
+
+/// The database as an administrator sees it: that of the app, or of the component at a path.
+priv fn admin_scope(component: str, keys: KeyRing) -> Scope needs { Backend, Loaded } fails { ApiError } {
+    let d = need_active()?
+    let found: Option<Scope> = std.sync.Shared.with(d) { d =>
+        if component == "" { return .Some(scope_for(d.manifest, ROOT_NAMESPACE, d.manifest.schema, keys)) }
+        for m in d.manifest.mounts { if m.path == component { return .Some(scope_for(d.manifest, m.space, m.schema, keys)) } }
+        .None
+    }
+    std.sync.Shared.release(move d)
+    let s = found ?? unknown("Component")?
+    s.function = "admin"
+    s.max_bytes = 268435456
+    s
+}
+
+/// Refuses to write once another deployment is active, whose schema the document wasn't checked against.
+priv fn still_active(s: Scope) needs { sql.Db } fails { ApiError, sql.Error } {
+    if active_id()? != s.deployment { fail ApiError { status: 409, code: "conflict", message: "Another deployment has just become active. Try again." } }
+}
+
+/// What an administrator hears of a refusal by the database layer.
+priv fn store_error(message: str) -> ApiError {
+    match message {
+        "invalid cursor" => ApiError { status: 400, code: "bad_request", message: "Invalid cursor." },
+        "query failed" | "database unavailable" | "write failed" | "delete failed" => ApiError { status: 500, code: "internal", message: "Internal server error." },
+        "document not found" => ApiError { status: 404, code: "not_found", message: "Document not found." },
+        _ => ApiError { status: 400, code: "bad_request", message: message.clone() },
+    }
+}
+
+priv fn document_error(s: Scope, table: str, doc: Json, message: str) -> ApiError {
+    let e = store_error(message)
+    if e.status != 400 { return e }
+    if message == "write failed: the document is too large" { return ApiError { status: 400, code: "bad_request", message: "the document is too large" } }
+    let .Some(t) = schema_table(s.schema, table) else { return e }
+    let why = provide { ScopeIds(s) } { explain_document(table_fields(t), doc, .None) }
+    if why is .Some(text) { e.message = text.clone() }
+    e
+}
+
+priv fn admin_tables() -> Json needs { Api } fails { ApiError } {
+    if (active_id() ?? db_down()?) == "" { return Json.object().with("tables", .Arr([])) }
+    let d = need_active()?
+    let all: Vec<(str, str, Json)> = std.sync.Shared.with(d) { d =>
+        let all: Vec<(str, str, Json)> = []
+        for m in d.manifest.mounts { all.push((m.path.clone(), m.space.clone(), m.schema.clone())) }
+        all.sort_by({ (a: (str, str, Json), b: (str, str, Json)) -> Ordering => a.0.cmp(b.0) })
+        let out: Vec<(str, str, Json)> = [("", ROOT_NAMESPACE.clone(), d.manifest.schema.clone())]
+        for x in all { out.push(x.clone()) }
+        out
+    }
+    std.sync.Shared.release(move d)
+    let list: Vec<Json> = []
+    for (path, space, schema) in all {
+        let tables = member_list(schema, "tables")
+        tables.sort_by({ (a: Json, b: Json) -> Ordering => (a.text("tableName") ?? "").cmp(b.text("tableName") ?? "") })
+        for t in tables {
+            let name = t.text("tableName") ?? ""
+            let n = count_rows(space, name) ?? db_down()?
+            list.push(Json.object().with("component", Json.str(path)).with("name", Json.str(name)).with("documents", Json.int(n.to_i64())).with("fields", table_fields(t)).with("indexes", .Arr(member_list(t, "indexes"))))
+        }
+    }
+    Json.object().with("tables", .Arr(list))
+}
+
+priv fn query_documents(a: Ask, keys: KeyRing) -> HttpOut needs { Api } fails { ApiError } {
+    let b = admin_body(a, ["component", "table", "index", "filter", "order", "limit", "cursor"])?
+    let s = admin_scope(maybe_text(b, "component")?, keys)?
+    let table = maybe_text(b, "table")?
+    if schema_table(s.schema, table) is .None { return unknown("Table")? }
+    let order = maybe_text(b, "order")?
+    if order != "" && order != "asc" && order != "desc" { return bad_ask("Invalid order.")? }
+    let limit: u64 = 50
+    if b.get("limit") is .Some(given) {
+        let .Num(n) = given else { return bad_ask("Invalid limit.")? }
+        if !(n >= 1.0 && n <= 200.0) { return bad_ask("Invalid limit.")? }
+        limit = n.to_u64()
+        if limit.to_f64() != n { return bad_ask("Invalid limit.")? }
+    }
+    let q = Json.object().with("table", Json.str(table)).with("order", Json.str(if order == "" { "desc" } else { order }))
+    if b.get("index") is .Some(index) {
+        if !(index is .Null) {
+            let kept = Json.object().with("name", Json.str(maybe_text(index, "name")?))
+            match index.get("range") {
+                .None | .Some(.Null) => {},
+                .Some(.Arr(range)) => { if range.len() > 0 { kept.set("range", .Arr(range.clone())) } },
+                _ => { return bad_ask("Invalid index range.")? },
+            }
+            q.set("index", kept)
+        }
+    }
+    if b.get("filter") is .Some(f) { if !(f is .Null) { q.set("filter", f.to_owned()) } }
+    let cursor = maybe_text(b, "cursor")?
+    let (docs, next) = s.browse(q, limit, cursor, PAGE_BYTES) catch { Invalid { message } => fail store_error(message) }
+    page(200, "application/json", "{\"documents\":[${std.text.join(docs, ",")}],\"nextCursor\":${text_or_null(next).encode()}}")
+}
+
+/// The table of a genuine id of this database.
+priv fn table_of(s: Scope, id: str) -> Option<OpaqueId> {
+    let p = s.keys.open_id(s.space, id) ?? return .None
+    if schema_table(s.schema, p.table) is .None { return .None }
+    .Some(p)
+}
+
+priv fn read_document(a: Ask, keys: KeyRing, id: str) -> HttpOut needs { Api } fails { ApiError } {
+    let s = admin_scope(first_of(a.query, "component"), keys)?
+    let p = table_of(s, id) ?? unknown("Document")?
+    let text = s.get(id) catch { Invalid { message } => fail store_error(message) }
+    if text == "null" { return unknown("Document")? }
+    page(200, "application/json", "{\"table\":${Json.str(p.table).encode()},\"document\":$text}")
+}
+
+/// Runs one of the writes below, again when other transactions got in its way.
+priv fn write_documents(what: str, a: Ask, keys: KeyRing, me: str, id: str) -> HttpOut needs { Api } fails { ApiError } {
+    let seen: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let tries: u64 = 0
+    loop {
+        match move (try write_once(what, a, keys, me, id, seen)) {
+            .Ok(out) => { return move out },
+            .Err(e) => { if !try_again(seen, mut tries) { fail e } },
+        }
+    }
+}
+
+priv fn write_once(what: str, a: Ask, keys: KeyRing, me: str, id: str, seen: std.sync.Atomic<bool>) -> HttpOut needs { Api } fails { ApiError } {
+    match what { "add" => add_document(a, keys, me, seen)?, "change" => change_document(a, keys, me, id, seen)?, _ => delete_documents(a, keys, me, seen)? }
+}
+
+priv fn add_document(a: Ask, keys: KeyRing, me: str, seen: std.sync.Atomic<bool>) -> HttpOut needs { Api } fails { ApiError } {
+    let b = admin_body(a, ["component", "table", "document"])?
+    let component = maybe_text(b, "component")?
+    let s = admin_scope(component, keys)?
+    let table = maybe_text(b, "table")?
+    if schema_table(s.schema, table) is .None { return unknown("Table")? }
+    let .Some(doc) = b.get("document") else { return bad_ask("Missing document.")? }
+    let (id, text): (str, str) = try {
+        sql.tx_with(write_mode()) { mut t => provide { NoteConflicts(seen) } { provide { sql.InTx(t.id()) } {
+            still_active(s)?
+            let id = s.insert(table, doc) catch { Invalid { message } => fail document_error(s, table, doc, message) }
+            let text = s.get(id) catch { Invalid { message } => fail store_error(message) }
+            (id, text)
+        } } }?
+    } catch { ApiError { status, code, message, .. } => reject<(str, str)>(status, code, message)?, sql.Error.Busy => { seen.store(true, .Release); db_down<(str, str)>()? }, _ => db_down<(str, str)>()? }
+    Signals.changed()
+    note_change(me, "document.create", [("component", component), ("table", table), ("id", id)])
+    page(201, "application/json", "{\"document\":$text}")
+}
+
+priv fn change_document(a: Ask, keys: KeyRing, me: str, id: str, seen: std.sync.Atomic<bool>) -> HttpOut needs { Api } fails { ApiError } {
+    let b = admin_body(a, ["component", "set", "unset"])?
+    let component = maybe_text(b, "component")?
+    let set: Vec<Member> = match b.get("set") { .None | .Some(.Null) => [], .Some(.Obj(members)) => members.clone(), _ => bad_ask("\"set\" must be an object.")? }
+    let unset: Vec<str> = []
+    match b.get("unset") {
+        .None | .Some(.Null) => {},
+        .Some(.Arr(names)) => { for n in names { if n is .Str(name) { unset.push(name.clone()) } else { return bad_ask("\"unset\" must be a list of field names.")? } } },
+        _ => { return bad_ask("\"unset\" must be a list of field names.")? },
+    }
+    for name in ["_id", "_creationTime"] {
+        let named = unset.contains(name)
+        for m in set { if m.key == name { named = true } }
+        if named { return bad_ask("field \"$name\": the server sets it")? }
+    }
+    let s = admin_scope(component, keys)?
+    let p = table_of(s, id) ?? unknown("Document")?
+    let text: str = try {
+        sql.tx_with(write_mode()) { mut t => provide { NoteConflicts(seen) } { provide { sql.InTx(t.id()) } {
+            still_active(s)?
+            let now = s.get(id) catch { Invalid { message } => fail store_error(message) }
+            if now == "null" { fail ApiError { status: 404, code: "not_found", message: "Document not found." } }
+            let doc = Json.object()
+            if (Json.parse(now) ?? Json.object()) is .Obj(members) { for m in members { if m.key != "_id" && m.key != "_creationTime" && !unset.contains(m.key) { doc.set(m.key, m.value.clone()) } } }
+            for m in set { doc.set(m.key, m.value.clone()) }
+            let _ = s.rewrite(p.table, p.raw, doc) catch { Invalid { message } => fail document_error(s, p.table, doc, message) }
+            s.get(id) catch { Invalid { message } => fail store_error(message) }
+        } } }?
+    } catch { ApiError { status, code, message, .. } => reject<str>(status, code, message)?, sql.Error.Busy => { seen.store(true, .Release); db_down<str>()? }, _ => db_down<str>()? }
+    Signals.changed()
+    note_change(me, "document.change", [("component", component), ("table", p.table.clone()), ("id", id.clone())])
+    page(200, "application/json", "{\"document\":$text}")
+}
+
+priv fn delete_documents(a: Ask, keys: KeyRing, me: str, seen: std.sync.Atomic<bool>) -> HttpOut needs { Api } fails { ApiError } {
+    let b = admin_body(a, ["component", "ids"])?
+    let component = maybe_text(b, "component")?
+    let .Some(.Arr(ids)) = b.get("ids") else { return bad_ask("\"ids\" must be a list of ids.")? }
+    if ids.len() == 0 || ids.len() > 200 { return bad_ask("\"ids\" must have between 1 and 200 ids.")? }
+    let s = admin_scope(component, keys)?
+    let found: Vec<OpaqueId> = []
+    let tables: Vec<str> = []
+    for x in ids {
+        let .Str(id) = x else { return bad_ask("\"ids\" must be a list of ids.")? }
+        let p = table_of(s, id) ?? bad_ask("Invalid id in \"ids\".")?
+        if !tables.contains(p.table) { tables.push(p.table.clone()) }
+        found.push(p)
+    }
+    let n: i64 = try {
+        sql.tx_with(write_mode()) { mut t => provide { NoteConflicts(seen) } { provide { sql.InTx(t.id()) } {
+            still_active(s)?
+            let n: i64 = 0
+            for p in found { n += sql.exec("DELETE FROM ${quote_name(physical_name(s.space, p.table))} WHERE id = ?1", [sql.text(p.raw)])? }
+            n
+        } } }?
+    } catch { ApiError { status, code, message, .. } => reject<i64>(status, code, message)?, sql.Error.Busy => { seen.store(true, .Release); db_down<i64>()? }, _ => db_down<i64>()? }
+    if n > 0 { Signals.changed() }
+    note_change(me, "document.delete", [("component", component), ("table", std.text.join(tables, ", ")), ("count", "$n")])
+    json_page(200, Json.object().with("deleted", Json.int(n)))
+}

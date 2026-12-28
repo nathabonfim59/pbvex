@@ -1,0 +1,239 @@
+namespace pbvex
+
+priv fn guess(times: u64, account: str, address: str) -> u64 needs { Tries } {
+    let allowed: u64 = 0
+    for _ in 0..times { if Tries.begin("password", account, address) is .None { allowed += 1 } }
+    allowed
+}
+
+test "guessing passwords is limited without locking anybody out" {
+    provide { std.sys.Host } { provide { CountedTries } {
+        assert guess(20, "ann", "10.0.0.1") == 10
+        let wait = Tries.begin("password", "ann", "10.0.0.1") ?? 0
+        assert wait > 0 && wait <= 300
+        // The owner, somewhere else, isn't held up by that.
+        assert Tries.begin("password", "ann", "10.0.0.2") is .None
+        Tries.passed("password", "ann", "10.0.0.2")
+        // Neither is another account at the same address.
+        assert Tries.begin("password", "bob", "10.0.0.1") is .None
+        // Many addresses together: from then on each has one try.
+        for i in 0..80 { let _ = guess(1, "ann", "10.1.0.$i") }
+        assert guess(5, "ann", "10.2.0.1") == 1
+        // Where the owner signed in before, the usual number is left.
+        assert guess(20, "ann", "10.0.0.2") == 10
+        // One password on many accounts.
+        let tried: u64 = 0
+        for i in 0..200 { tried += guess(1, "user$i", "10.3.0.1") }
+        assert tried == 100
+        // Codes are counted for themselves.
+        assert Tries.begin("code", "ann", "10.0.0.1") is .None
+    } }
+}
+
+test "counters stay within their bounds" {
+    let c = Counters { life: 1000, all: provide { std.sys.Host } { std.SecureMap.new<str, Counter>()? } }
+    for i in 0..MAX_COUNTERS * 2 { c.write("k$i", Counter { n: 1, since: i.to_i64() / 100 }, i.to_i64() / 100) }
+    assert c.all.len() <= MAX_COUNTERS
+    assert c.read("k${MAX_COUNTERS * 2 - 1}", 400).n == 1
+    assert c.read("k${MAX_COUNTERS * 2 - 1}", 1500).n == 0
+}
+
+test "requests that began earlier don't start the count again" {
+    let l = provide { std.sys.Host } { empty_ledger()? }
+    for i in 0..10 { assert l.take("mail", 10, 100000 - i.to_i64()) is .None }
+    assert !(l.take("mail", 10, 99000) is .None)
+    // A clock that was set back by hours doesn't keep anybody out for longer.
+    let m = provide { std.sys.Host } { empty_ledger()? }
+    assert m.take("mail", 1, 90000000) is .None
+    assert m.take("mail", 1, 1000) is .None
+}
+
+test "ever new accounts and addresses don't use ever more memory" {
+    let shared = provide { std.sys.Host } { new_ledger()? }
+    defer drop_ledger(move shared)
+    shared.with { mut l =>
+        // An account under attack, and three times as many others as there is room for.
+        for _ in 0..10 { let _ = l.begin(PASSWORDS, "victim", "bad", "victim bad", 0) }
+        for i in 0..MAX_COUNTERS * 3 {
+            let _ = l.begin(PASSWORDS, "account $i", "address $i", "pair $i", 0)
+            if i % 2 == 0 { l.passed("account $i", "address $i", "pair $i", 0) }
+        }
+        for n in l.sizes() { assert(n <= MAX_COUNTERS) }
+    }
+}
+
+test "passwords in addresses aren't shown" {
+    assert without_password("https://s3.example.com/x@y") == "https://s3.example.com/x@y"
+    assert without_password("https://me:p@ss@s3.example.com/x") == "https://s3.example.com/x"
+    assert without_password("é:p@host") == "host"
+    assert without_password("ééé") == "ééé" && without_password("") == ""
+    assert cut_text("ééé", 3) == "é…" && cut_text("ééé", 6) == "ééé"
+}
+
+test "addresses and ranges" {
+    assert (parse_ip("192.168.1.20") ?? 0) == 3232235796
+    assert show_ip(3232235796) == "192.168.1.20"
+    for bad in ["", "1.2.3", "1.2.3.256", "1.2.3.4.5", "a.b.c.d", "1..2.3", "-1.2.3.4"] { assert parse_ip(bad) is .None }
+    let r = parse_range("10.0.0.0/8") ?? fail Invalid { message: "range" }
+    assert r.has(parse_ip("10.255.0.1") ?? 0) && !r.has(parse_ip("11.0.0.1") ?? 0)
+    assert parse_range("10.0.0.0/33") is .None && parse_range("10.0.0.0/") is .None
+    let all = parse_range("0.0.0.0/0") ?? fail Invalid { message: "range" }
+    assert all.has(1)
+    assert (network_of("2001:DB8:0:1::5") ?? "") == "2001:db8:0:1::/64"
+    assert (network_of("[2001:db8::7]:443") ?? "") == "2001:db8:0:0::/64"
+    assert (network_of("::1") ?? "") == "0:0:0:0::/64"
+    assert (network_of("::ffff:10.0.0.1") ?? "") == "10.0.0.1"
+    for bad in ["", "unknown", "x::1", "[::1", "12"] { assert network_of(bad) is .None }
+}
+
+priv fn asked_from(conn: http.ConnId, forwarded: str) -> Ask {
+    Ask { conn, method: "GET", raw_path: "/", path: "/", raw_query: "", query: [], headers: if forwarded == "" { [] } else { [("X-Forwarded-For", forwarded.clone())] }, body: [], id: "r" }
+}
+
+test "only trusted proxies say who their client is" {
+    provide { std.sys.Host } { provide { PeerBook, NoLogs } {
+        let conn = http.ConnId { slot: 3, gen: 7 }
+        Peers.accepted(5, parse_ip("10.0.0.9") ?? 0)
+        Peers.accepted(6, parse_ip("8.8.8.8") ?? 0)
+        Peers.heard(5)
+        Peers.seen(conn)
+        // Later reads on other connections don't change who this one is.
+        Peers.heard(6)
+        Peers.seen(conn)
+        assert client_address(asked_from(conn, ""), []) == "10.0.0.9"
+        assert client_address(asked_from(conn, "1.2.3.4"), []) == "10.0.0.9"
+        let trusted: Vec<IpRange> = [parse_range("10.0.0.0/8") ?? fail Invalid { message: "range" }]
+        assert client_address(asked_from(conn, "1.2.3.4"), trusted) == "1.2.3.4"
+        // The client made up the first one.
+        assert client_address(asked_from(conn, "9.9.9.9, 1.2.3.4, 10.0.0.2"), trusted) == "1.2.3.4"
+        assert client_address(asked_from(conn, "1.2.3.4:5555"), trusted) == "1.2.3.4"
+        assert client_address(asked_from(conn, "junk"), trusted) == "10.0.0.9"
+        assert client_address(asked_from(http.ConnId { slot: 3, gen: 8 }, ""), trusted) == "unknown"
+    } }
+}
+
+test "the journal keeps the newest entries" {
+    provide { std.sys.Host } { provide { MemoryJournal } {
+        assert Journal.lines(LogSearch {}).get("newest") is .Some(.Null)
+        for i in 0..MAX_LINES + 10 { Journal.log(if i % 2 == 0 { "info" } else { "error" }, "Line $i", Json.object().with("function", Json.str("f${i % 3}")).with("requestId", Json.str("r$i"))) }
+        let all = Journal.lines(LogSearch { limit: 2 })
+        assert (all.num("oldest") ?? 0.0) == 11.0 && (all.num("newest") ?? 0.0) == (MAX_LINES + 10).to_f64()
+        let two = member_list(all, "entries")
+        assert two.len() == 2 && (two[0].text("message") ?? "") == "Line ${MAX_LINES + 9}"
+        assert (member_list(Journal.lines(LogSearch { level: "error", limit: 1 }), "entries")[0].text("level") ?? "") == "error"
+        assert member_list(Journal.lines(LogSearch { request: "r100" }), "entries").len() == 1
+        assert member_list(Journal.lines(LogSearch { text: "lINE 100", before: 120 }), "entries").len() == 1
+        assert member_list(Journal.lines(LogSearch { after: MAX_LINES + 8, limit: 50 }), "entries").len() == 2
+        assert member_list(Journal.lines(LogSearch { after: 9007199254740990 }), "entries").len() == 0
+        // Big entries push out old ones early, and are cut themselves.
+        for _ in 0..1000 { Journal.log("info", "é".repeat(20000), Json.object().with("x", Json.str("y".repeat(100000)))) }
+        let big = Journal.lines(LogSearch { limit: 200 })
+        assert (big.num("newest") ?? 0.0) - (big.num("oldest") ?? 0.0) < 600.0
+        assert (member_list(big, "entries")[0].text("message") ?? "").len() < MAX_LINE_BYTES + 4
+    } }
+}
+
+priv fn next_of(schedule: str, from: str) -> str {
+    let c = Cron.parse(schedule) ?? return "bad"
+    if next_run(c, parse_stamp(from) ?? 0) is .Some(t) { stamp(t) } else { "never" }
+}
+
+test "the next run of a schedule" {
+    let now = "2026-12-27 12:00:00.000Z"
+    assert next_of("* * * * *", now) == "2026-12-27 12:01:00.000Z"
+    assert next_of("0 3 * * *", now) == "2026-12-28 03:00:00.000Z"
+    assert next_of("0 12 * * *", now) == "2026-12-28 12:00:00.000Z"
+    assert next_of("30 12 27 12 *", now) == "2026-12-27 12:30:00.000Z"
+    assert next_of("0 0 29 2 *", now) == "2028-02-29 00:00:00.000Z"
+    assert next_of("0 0 30 2 *", now) == "never"
+}
+
+priv fn why(fields: str, doc: str, known: str) -> str {
+    let k: Option<Json> = if known == "" { .None } else { .Some(Json.parse(known) ?? Json.Null) }
+    provide { AnyId } { explain_document(Json.parse(fields) ?? Json.Null, Json.parse(doc) ?? Json.Null, k) ?? "nothing" }
+}
+
+test "what is wrong with a document is told without its values" {
+    let f = r###"{"done":{"type":"boolean"},"n":{"type":"optional","validator":{"type":"number"}},"meta":{"type":"optional","validator":{"type":"object","shape":{"size":{"type":"number"}}}},"kind":{"type":"defaulted","validator":{"type":"union","validators":[{"type":"literal","value":"a"},{"type":"null"}]},"defaultValue":"a"}}"###
+    assert why(f, r###"{"done":true}"###, "") == "nothing"
+    assert why(f, r###"{"done":"secret"}"###, "") == "field \"done\": expected a boolean, found a string"
+    assert why(f, r###"{}"###, "") == "field \"done\": missing, expected a boolean"
+    assert why(f, r###"{"done":true,"meta":{"size":"secret"}}"###, "") == "field \"meta.size\": expected a number, found a string"
+    assert why(f, r###"{"done":true,"kind":"secret"}"###, "") == "field \"kind\": expected \"a\" or null, found a string"
+    assert why(f, r###"{"done":true,"extra":1}"###, "") == "field \"extra\": the schema doesn't have it"
+    assert why(f, r###"{"done":true,"extra":1}"###, r###"{"extra":{"type":"number"}}"###) == "field \"extra\": the schema doesn't have it"
+    assert why(f, r###"{"done":true,"secret":1}"###, "{}") == "it has a field that the schema doesn't have"
+    assert why(f, r###"{"done":true,"meta":{"size":1,"secret":1}}"###, "{}") == "field \"meta\": it has a field that the schema doesn't have"
+    assert why(f, r###"{"done":true,"_id":"x"}"###, "") == "field \"_id\": the server sets it"
+}
+
+priv fn manifest_with(tables: str) -> Manifest {
+    let m = empty_manifest()
+    m.schema = Json.parse("{\"tables\":[$tables]}") ?? Json.Null
+    m
+}
+
+priv fn table_text(name: str, kind: str, index: str) -> str { "{\"tableName\":\"$name\",\"fields\":{\"n\":{\"type\":\"$kind\"}},\"indexes\":[$index]}" }
+
+priv fn switched(from: Manifest, to: Manifest, keys: KeyRing) -> str needs { Backend } fails { Invalid, sql.Error } {
+    let code = Deployment { id: "d", hash: "h", manifest: to.clone(), program: load_bundle("")? }
+    try { let _ = change_schema(from, to, code, false, keys, 0)? } catch {
+        DeployError { code, message } => { return "$code: $message" },
+        Invalid { message } => { return message.clone() },
+        _ => ?,
+    }
+    ""
+}
+
+test "only tables that change are counted, read and named" {
+    provide { http.Client.Host } { provide { sql.sqlite.Memory, SiteWith(Settings {}), NoSignals, LocalBlobs("/tmp/none"), FixedVars(Map.new()), NoMail, OpenGate, NoLogs, NoEngines } {
+        create_system_tables()?
+        create_deployment_tables()?
+        let keys = load_keys()?
+        let first = manifest_with("${table_text("big", "number", "")},${table_text("small", "number", "")}")
+        assert switched(empty_manifest(), first, keys)? == ""
+        let s = scope_for(first, ROOT_NAMESPACE, first.schema, keys)
+        let one = Json.object().with("n", Json.int(77123))
+        let _ = s.insert("small", one)?
+        let _ = s.insert("big", one)?
+        for x in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n"] { write_sql("INSERT INTO \"t_big\" (id, created, data, ord) SELECT id || '$x', created, data, ord FROM \"t_big\"", [])? }
+        // Another table, and an index on the big one.
+        let second = manifest_with("${table_text("big", "number", "{\"name\":\"by_n\",\"fields\":[\"n\"]}")},${table_text("small", "any", "")},${table_text("more", "string", "")}")
+        assert switched(first, second, keys)? == ""
+        let grown = switched(second, manifest_with("${table_text("big", "any", "")},${table_text("small", "any", "")}"), keys)?
+        assert grown.starts_with("activation_failed: table \"big\": ") && grown.contains("10000 documents")
+        let wrong = switched(second, manifest_with("${table_text("big", "number", "")},${table_text("small", "string", "")}"), keys)?
+        assert wrong.starts_with("activation_failed: table \"small\" has a document that doesn't fit the new schema: field \"n\": expected a string, found a number.")
+        assert wrong.contains("migration") && !wrong.contains("77123")
+    } }
+}
+
+test "pages of documents end by number and by size" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        create_system_tables()?
+        let keys = load_keys()?
+        let s = test_scope(keys)?
+        let table = schema_table(s.schema, "items") ?? return
+        reshape_table(s.space, table)?
+        for i in 0..20 { let _ = s.insert("items", item("x".repeat(1000), i.to_i64()))? }
+        let q = Json.parse(r###"{"table":"items","order":"desc","index":{"name":"by_rank"}}"###)?
+        let seen: Vec<i64> = []
+        let cursor = ""
+        let pages: u64 = 0
+        loop {
+            let (docs, next) = s.browse(q, 7, cursor, 1000000)?
+            for d in docs { seen.push((Json.parse(d)?.num("rank") ?? 0.0).to_i64()) }
+            pages += 1
+            cursor = next.clone()
+            if next == "" { break }
+        }
+        assert pages == 3 && seen.len() == 20 && seen[0] == 19 && seen[19] == 0
+        // At least one, however large it is.
+        let small = s.browse(q, 7, "", 1)?
+        assert small.0.len() >= 1 && small.0.len() <= 4
+        let (_, next) = s.browse(q, 7, "", 1000000)?
+        let other = Json.parse(r###"{"table":"items","order":"asc","index":{"name":"by_rank"}}"###)?
+        let refused = try s.browse(other, 7, next, 1000000)
+        assert refused is .Err(Invalid { message: "invalid cursor" })
+    } }
+}

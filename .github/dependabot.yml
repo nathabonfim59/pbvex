@@ -12,8 +12,14 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
 
-  - package-ecosystem: gomod
-    directory: /backend
+  - package-ecosystem: npm
+    directory: /dashboard
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: npm
+    directory: /site
     schedule:
       interval: weekly
     open-pull-requests-limit: 5

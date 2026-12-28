@@ -1,0 +1,250 @@
+/// The command line and the environment.
+namespace pbvex
+
+pub struct Config {
+    pub dir: str = "./pb_data"
+    pub addr: u32 = 2130706433
+    pub port: u16 = 8090
+    pub web: WebOptions = WebOptions { public_dir: "./pb_public" }
+    pub site: Settings = Settings {}
+    pub clean_every_ms: i64 = 3600000
+    /// The process that watches over this one, or 0.
+    pub guard: u64 = 0
+    /// Socket of the operator's policy service, or empty.
+    pub policy_socket: str = ""
+    pub policy_timeout_ms: u64 = 2000
+    pub s3: Option<Bucket> = .None
+    /// Address of the database, with its password. Empty for SQLite in `dir`.
+    pub database: str = ""
+    /// Token for a database that is reached over HTTP.
+    pub database_token: str = ""
+    pub connections: u64 = CONNECTIONS
+    /// What the command is, with what follows it.
+    pub command: Vec<str> = []
+    pub notes: Vec<str> = []
+}
+
+/// An S3-compatible bucket.
+pub struct Bucket {
+    pub name: str
+    pub area: str
+    pub endpoint: str
+    pub key: str
+    pub secret: str
+    pub path_style: bool
+}
+
+/// Milliseconds of a duration such as `1h30m`, `250ms` or `0`.
+pub fn parse_duration(text: str) -> Option<i64> {
+    if text == "0" { return .Some(0) }
+    let total = 0.0
+    let i: u64 = 0
+    if text == "" { return .None }
+    while i < text.len() {
+        let start = i
+        while i < text.len() && ((text.byte(i) >= '0' && text.byte(i) <= '9') || text.byte(i) == '.') { i += 1 }
+        let n = std.num.parse_f64(text[start..i]) ?? return .None
+        let unit_at = i
+        while i < text.len() && !((text.byte(i) >= '0' && text.byte(i) <= '9') || text.byte(i) == '.') { i += 1 }
+        let scale = match text[unit_at..i].clone() { "ns" => 0.000001, "us" => 0.001, "ms" => 1.0, "s" => 1000.0, "m" => 60000.0, "h" => 3600000.0, _ => return .None }
+        total += n * scale
+    }
+    if !(total < 1000000000000000.0) { return .None }
+    .Some(total.to_i64())
+}
+
+priv fn parse_flag(text: str) -> Option<bool> {
+    match text { "1" | "t" | "T" | "true" | "TRUE" | "True" => .Some(true), "0" | "f" | "F" | "false" | "FALSE" | "False" => .Some(false), _ => .None }
+}
+
+/// Settings that take a value, from a flag or the environment: flag, variable.
+priv const NAMED: [(str, str); 19] = [
+    ("dir", ""), ("publicDir", ""), ("queryTimeout", ""), ("hostingSocket", "PBVEX_HOSTING_SOCKET"), ("hostingTimeout", "PBVEX_HOSTING_TIMEOUT"),
+    ("storageAllowedTypes", "PBVEX_STORAGE_ALLOWED_TYPES"), ("storageMaxFileSize", "PBVEX_STORAGE_MAX_FILE_SIZE"), ("storageTokenMaxSize", "PBVEX_STORAGE_TOKEN_MAX_SIZE"),
+    ("storageMaxFiles", "PBVEX_STORAGE_MAX_FILES"), ("storageUploadTtl", "PBVEX_STORAGE_UPLOAD_TTL"), ("storageUrlSignTtl", "PBVEX_STORAGE_URL_SIGN_TTL"),
+    ("storagePublicCacheTtl", "PBVEX_STORAGE_PUBLIC_CACHE_TTL"), ("storageCleanupInterval", "PBVEX_STORAGE_CLEANUP_INTERVAL"), ("storageBaseUrl", "PBVEX_STORAGE_BASE_URL"),
+    ("storageBasePath", "PBVEX_STORAGE_BASE_PATH"), ("appUrl", "PBVEX_APP_URL"), ("trustedProxies", "PBVEX_TRUSTED_PROXIES"),
+    ("databaseUrl", "PBVEX_DATABASE_URL"), ("databaseConnections", "PBVEX_DATABASE_CONNECTIONS"),
+]
+
+priv const SWITCHES: [str; 6] = ["dev", "indexFallback", "admin-ui", "automigrate", "hooksWatch", "hostingEnabled"]
+/// Flags of the PocketBase version that take a value and mean nothing here.
+priv const IGNORED: [str; 5] = ["hooksDir", "hooksPool", "migrationsDir", "encryptionEnv", "storageFilePrefix"]
+
+priv fn natural(name: str, v: str) -> u64 fails { Invalid } { std.num.parse_u64(v) ?? bad("invalid number for $name: $v")? }
+priv fn span_ms(name: str, v: str) -> i64 fails { Invalid } { parse_duration(v) ?? bad("invalid duration for $name: $v")? }
+
+priv fn Config.apply(mut c: Config, name: str, v: str) fails { Invalid } {
+    match name {
+        "dir" => { c.dir = v.clone() },
+        "publicDir" => { c.web.public_dir = v.clone() },
+        "http" => { c.listen(v)? },
+        "databaseUrl" => { c.database = v.clone() },
+        "databaseConnections" => {
+            c.connections = natural(name, v)?
+            if c.connections == 0 || c.connections > 1000 { fail Invalid { message: "databaseConnections must be between 1 and 1000" } }
+        },
+        "queryTimeout" => { c.site.timeout_ms = std.num.clamp(natural(name, v)? * 1000, 1000, 100000) },
+        "hostingSocket" => { c.policy_socket = v.clone() },
+        "hostingTimeout" => {
+            let ms = span_ms(name, v)?
+            if ms < 0 || ms > 30000 { fail Invalid { message: "hostingTimeout must be at most 30s" } }
+            c.policy_timeout_ms = if ms == 0 { 2000 } else { ms.to_u64() }
+        },
+        "storageAllowedTypes" => {
+            let list: Vec<str> = []
+            for t in v.split(",") { if t.trim() != "" { list.push(t.trim().clone()) } }
+            c.site.allowed_types = list
+        },
+        "storageMaxFileSize" => { c.site.max_file_bytes = natural(name, v)? },
+        "storageTokenMaxSize" => { c.site.token_max_bytes = natural(name, v)? },
+        "storageMaxFiles" => { c.site.max_files = natural(name, v)? },
+        "storageUploadTtl" => { c.site.upload_ttl_ms = span_ms(name, v)? },
+        "storageUrlSignTtl" => { c.site.url_ttl_ms = span_ms(name, v)? },
+        "storagePublicCacheTtl" => { c.site.public_cache_s = (span_ms(name, v)? / 1000).to_u64() },
+        "storageCleanupInterval" => { c.clean_every_ms = std.num.max(span_ms(name, v)?, 1000) },
+        "storageBaseUrl" => { c.site.storage_url = trim_slash(v) },
+        "storageBasePath" => {
+            let path = "/${trim_slash(if v.starts_with("/") { v[1..v.len()].clone() } else { v.clone() })}"
+            if !path.starts_with("/api/pbvex/") || path.contains("{") || path.contains("*") { fail Invalid { message: "storageBasePath must be under /api/pbvex/" } }
+            c.site.storage_path = path
+        },
+        "appUrl" => {
+            if !v.starts_with("http://") && !v.starts_with("https://") { fail Invalid { message: "appUrl must be an http or https URL" } }
+            c.site.app_url = trim_slash(v)
+        },
+        "trustedProxies" => {
+            let list: Vec<IpRange> = []
+            for t in v.split(",") { if t.trim() != "" { list.push(parse_range(t.trim().clone()) ?? bad("trustedProxies must be IPv4 addresses or ranges such as 10.0.0.0/8: $t")?) } }
+            c.web.trusted = list
+        },
+        _ => {},
+    }
+}
+
+priv fn Config.listen(mut c: Config, text: str) fails { Invalid } {
+    let colon = text.len()
+    for i in 0..text.len() { if text.byte(i) == ':' { colon = i } }
+    if colon == text.len() { fail Invalid { message: "the address must have a port: $text" } }
+    let port = natural("http", text[colon + 1..text.len()].clone())?
+    if port > 65535 { fail Invalid { message: "invalid port: $port" } }
+    c.port = port.to_u16()
+    let host = text[0..colon].clone()
+    if host == "localhost" || host == "[::1]" { c.addr = 2130706433; return }
+    if host == "" { c.addr = 0; return }
+    let parts = host.split(".")
+    if parts.len() != 4 { fail Invalid { message: "the address must be an IPv4 address or localhost: $host" } }
+    let addr: u32 = 0
+    for p in parts {
+        let n = natural("http", p)?
+        if n > 255 { fail Invalid { message: "invalid address: $host" } }
+        addr = (addr << 8) | n.to_u32()
+    }
+    c.addr = addr
+}
+
+/// Whether only this machine can connect.
+pub fn Config.local(c: Config) -> bool { (c.addr >> 24) == 127 }
+
+priv fn var_of(vars: Map<str, str>, name: str) -> str { vars.lookup(name) ?? "" }
+
+/// Reads the settings: defaults, then the environment, then the command line.
+pub fn read_config(args: Vec<str>, vars: Map<str, str>) -> Config fails { Invalid } {
+    let c = Config {}
+    let policy = false
+    if var_of(vars, "PBVEX_HOSTING_ENABLED") != "" { policy = parse_flag(var_of(vars, "PBVEX_HOSTING_ENABLED")) ?? bad("invalid PBVEX_HOSTING_ENABLED")? }
+    for (name, variable) in NAMED {
+        let v = if variable == "" { "" } else { var_of(vars, variable) }
+        if v != "" { c.apply(name, v)? }
+    }
+    c.database_token = var_of(vars, "PBVEX_DATABASE_TOKEN")
+    c.web.dev_token = var_of(vars, "PBVEX_DEV_DEPLOY_TOKEN")
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("--") {
+            c.command.push(a)
+            continue
+        }
+        let cut = a.find("=") ?? a.len()
+        let name = a[2..cut].clone()
+        let given: Option<str> = if cut < a.len() { .Some(a[cut + 1..a.len()].clone()) } else { .None }
+        let switch = false
+        for s in SWITCHES { if s == name { switch = true } }
+        if switch {
+            // The value may follow, as with any other flag. Anything else that follows is a word of its own.
+            if given is .None && i < args.len() && (args[i] == "true" || args[i] == "false") {
+                given = .Some(args[i].clone())
+                i += 1
+            }
+            let on = parse_flag(given ?? "true") ?? bad("invalid value for --$name")?
+            match name {
+                "dev" => { c.site.dev = on },
+                "indexFallback" => { c.web.index_fallback = on },
+                "hostingEnabled" => { policy = on },
+                "admin-ui" => { c.web.dashboard = on },
+                _ => {},
+            }
+            continue
+        }
+        let known = name == "http"
+        for (n, _) in NAMED { if n == name { known = true } }
+        let ignored = false
+        for n in IGNORED { if n == name { ignored = true } }
+        if !known && !ignored { return bad("unknown flag: --$name")? }
+        let v: str = if given is .Some(x) { x.clone() } else {
+            if i >= args.len() { return bad("flag needs a value: --$name")? }
+            i += 1
+            args[i - 1].clone()
+        }
+        if known && name == "databaseUrl" && (v.contains("@") || v.contains("authToken=")) { c.notes.push("Other programs on this machine can see the database address among the arguments. Set PBVEX_DATABASE_URL instead.") }
+        if known { c.apply(name, v)? } else { c.notes.push("--$name belongs to PocketBase and does nothing here") }
+    }
+    if policy && !c.policy_socket.starts_with("/") { return bad("hosting needs an absolute socket path of at most 100 bytes")? }
+    if policy && c.policy_socket.len() > 100 { return bad("hosting needs an absolute socket path of at most 100 bytes")? }
+    if !policy { c.policy_socket = "" }
+    if c.site.max_file_bytes == 0 || c.site.max_file_bytes > 1073741824 { return bad("storageMaxFileSize must be between 1 byte and 1 GiB")? }
+    c.read_mail(vars)?
+    c.read_bucket(vars)?
+    c.site.database_elsewhere = c.database != ""
+    if c.site.app_url == "" { c.site.app_url = "http://localhost:${c.port}" }
+    c
+}
+
+priv fn Config.read_mail(mut c: Config, vars: Map<str, str>) fails { Invalid } {
+    let name = var_of(vars, "PBVEX_SMTP_SENDER_NAME")
+    if name != "" { c.site.sender_name = name; c.site.app_name = var_of(vars, "PBVEX_SMTP_SENDER_NAME") }
+    let address = var_of(vars, "PBVEX_SMTP_SENDER_ADDRESS")
+    if address != "" { c.site.sender_address = address }
+    let app = var_of(vars, "PBVEX_APP_NAME")
+    if app != "" { c.site.app_name = app }
+    let host = var_of(vars, "PBVEX_SMTP_HOST")
+    let on = var_of(vars, "PBVEX_SMTP_ENABLED")
+    let enabled = if on == "" { host != "" } else { parse_flag(on) ?? bad("invalid PBVEX_SMTP_ENABLED")? }
+    if !enabled { return }
+    if host == "" { fail Invalid { message: "PBVEX_SMTP_HOST is required when mail is enabled" } }
+    let port = var_of(vars, "PBVEX_SMTP_PORT")
+    let n: u64 = if port == "" { 587 } else { natural("PBVEX_SMTP_PORT", port)? }
+    if n == 0 || n > 65535 { fail Invalid { message: "invalid PBVEX_SMTP_PORT" } }
+    let tls = var_of(vars, "PBVEX_SMTP_TLS")
+    let whole = if tls == "" { n == 465 } else { parse_flag(tls) ?? bad("invalid PBVEX_SMTP_TLS")? }
+    c.site.smtp = .Some(Smtp { host, port: n.to_u16(), username: var_of(vars, "PBVEX_SMTP_USERNAME"), password: var_of(vars, "PBVEX_SMTP_PASSWORD"), tls: whole })
+}
+
+priv fn Config.read_bucket(mut c: Config, vars: Map<str, str>) fails { Invalid } {
+    let p = "PBVEX_HOST_STORAGE_S3_"
+    let set = ""
+    for s in ["BUCKET", "REGION", "ENDPOINT", "ACCESS_KEY", "SECRET", "FORCE_PATH_STYLE"] { if set == "" && var_of(vars, "$p$s") != "" { set = s.clone() } }
+    let on = var_of(vars, "${p}ENABLED")
+    let enabled = if on == "" { false } else { parse_flag(on) ?? bad("invalid boolean for ${p}ENABLED")? }
+    if !enabled {
+        if set != "" { fail Invalid { message: "${p}ENABLED must be true when $p$set is set" } }
+        return
+    }
+    let style = var_of(vars, "${p}FORCE_PATH_STYLE")
+    let b = Bucket { name: var_of(vars, "${p}BUCKET"), area: var_of(vars, "${p}REGION"), endpoint: trim_slash(var_of(vars, "${p}ENDPOINT")), key: var_of(vars, "${p}ACCESS_KEY"), secret: var_of(vars, "${p}SECRET"), path_style: if style == "" { false } else { parse_flag(style) ?? bad("invalid boolean for ${p}FORCE_PATH_STYLE")? } }
+    if b.name == "" || b.area == "" || b.endpoint == "" || b.key == "" || b.secret == "" { fail Invalid { message: "${p}BUCKET, REGION, ENDPOINT, ACCESS_KEY and SECRET are required" } }
+    if !b.endpoint.contains("://") { b.endpoint = "https://${b.endpoint}" }
+    c.s3 = .Some(b)
+}

@@ -1,0 +1,295 @@
+/// Databases that are reached over HTTP with the protocol of Turso and libSQL ("Hrana over HTTP",
+/// `POST /v2/pipeline`). They speak SQLite's SQL.
+///
+/// One transaction writes at a time, as in SQLite. Turso's newer engine also has `BEGIN CONCURRENT`, but
+/// that only notices two transactions writing the same row, not one reading what the other changes, and
+/// mutations rely on both.
+namespace pbvex
+
+/// How long a transaction waits for others to stop writing.
+priv const TURSO_WAIT_NS: u64 = 10000000000
+priv const TURSO_MAX_REPLY: u64 = 268435456
+
+/// Where a database is, and the token for it.
+pub struct TursoAddress {
+    pub base: str
+    pub token: str
+}
+
+pub fn is_turso(url: str) -> bool {
+    for s in ["libsql://", "turso://", "https://", "http://"] { if url.starts_with(s) { return true } }
+    false
+}
+
+pub fn read_turso(url: str, token: str) -> TursoAddress fails { Invalid } {
+    let v = std.url.parse_view(url) catch { _ => bad("invalid database address")? }
+    if v.host == "" || v.userinfo != "" { return bad("invalid database address")? }
+    let found = token.clone()
+    if v.query is .Some(q) { let query: str = q.to_owned(); for part in query.split("&") { if part.starts_with("authToken=") { found = part[10..part.len()].clone() } } }
+    let port: str = match v.port { .Some(p) => ":$p", .None => "" }
+    let near = v.host == "localhost" || v.host == "::1" || v.host == "[::1]" || (v.host.starts_with("127.") && !(parse_ip(v.host.to_owned()) is .None))
+    if v.scheme == "http" && found != "" && !near { return bad("anybody on the way could read the token of a database at an http:// address. Use https:// or libsql://")? }
+    TursoAddress { base: "${if v.scheme == "http" { "http" } else { "https" }}://${v.host}$port", token: found }
+}
+
+/// A connection that the server keeps for a transaction. Each answer has the baton for the next request.
+priv struct RemoteStream {
+    id: u64
+    baton: str
+    base: str
+    /// The statement that starts the transaction, until it was sent with the first other one.
+    begin: str
+    writes: bool
+}
+
+/// Why a statement failed: the code that the server gave and its message.
+priv struct Refusal { code: str, message: str }
+
+priv fn Refusal.error(r: Refusal) -> sql.Error {
+    if r.code.starts_with("SQLITE_BUSY") || r.message.contains("database is locked") { return .Busy }
+    if r.message.contains("UNIQUE constraint") { return .UniqueViolation }
+    if r.code.starts_with("SQLITE_CONSTRAINT") { return .Constraint }
+    if r.code.contains("TIMEOUT") || r.code.contains("EXPIRED") { return .Timeout }
+    if r.code == "HTTP" { return .Connection }
+    .Internal
+}
+
+/// Whether the transaction goes on after this. Otherwise the server may have ended it, and later statements
+/// would run on their own.
+priv fn Refusal.harmless(r: Refusal) -> bool { r.code.starts_with("SQLITE_CONSTRAINT") || r.code == "SQLITE_ERROR" || r.code.starts_with("SQL_") }
+
+priv fn encode_statement(s: str, params: [sql.Val]) -> Json fails { sql.Error } {
+    let args: Vec<Json> = []
+    for p in params {
+        args.push(match p {
+            .Null => Json.object().with("type", Json.str("null")),
+            .Bool(b) => Json.object().with("type", Json.str("integer")).with("value", Json.str(if b { "1" } else { "0" })),
+            .Int(i) => Json.object().with("type", Json.str("integer")).with("value", Json.str("$i")),
+            .Real(f) => Json.object().with("type", Json.str("float")).with("value", .Num(f)),
+            .Text(t) => Json.object().with("type", Json.str("text")).with("value", Json.str(t)),
+            .Bytes(b) => Json.object().with("type", Json.str("blob")).with("base64", Json.str(std.enc.base64_str(b, .StandardNoPad))),
+            .Ext { .. } => fail sql.Error.Usage,
+        })
+    }
+    Json.object().with("sql", Json.str(s)).with("args", .Arr(args)).with("want_rows", .Bool(true))
+}
+
+priv fn read_cell(j: Json) -> sql.Val fails { sql.Error } {
+    match j.text("type") ?? "" {
+        "null" => .Null,
+        "integer" => .Int(if j.text("value") is .Some(t) { std.num.parse_i64(t) ?? fail sql.Error.Decode } else { (j.num("value") ?? fail sql.Error.Decode).to_i64() }),
+        "float" => .Real(j.num("value") ?? fail sql.Error.Decode),
+        "text" => .Text(j.text("value") ?? fail sql.Error.Decode),
+        "blob" => {
+            let t = (j.text("base64") ?? fail sql.Error.Decode).replace("=", "")
+            .Bytes(b64url_decode(t.replace("+", "-").replace("/", "_")) ?? fail sql.Error.Decode)
+        },
+        _ => fail sql.Error.Decode,
+    }
+}
+
+priv fn read_result(j: Json, kind: sql.BatchKind) -> sql.BatchOut fails { sql.Error } {
+    if kind is .Exec { return .Exec { changes: (j.num("affected_row_count") ?? 0.0).to_i64() } }
+    let columns: Vec<str> = []
+    for c in member_list(j, "cols") { columns.push(c.text("name") ?? "") }
+    let items: Vec<sql.Record> = []
+    for row in member_list(j, "rows") {
+        let vals: Vec<sql.Val> = []
+        if row is .Arr(cells) { for c in cells { vals.push(read_cell(c)?) } }
+        items.push(sql.Record { vals })
+    }
+    .Rows { rows: sql.Rows { columns, items } }
+}
+
+priv fn refusal_of(j: Json) -> Refusal { Refusal { code: j.text("code") ?? "", message: j.text("message") ?? "" } }
+priv fn not_reached(why: str) -> Refusal { Refusal { code: "HTTP", message: why.clone() } }
+
+/// Sends requests on a stream, and gives the whole answer.
+priv fn send_pipeline(a: TursoAddress, base: str, baton: str, requests: Vec<Json>) -> Json needs { http.Client } fails { Refusal } {
+    let body = Json.object().with("baton", if baton == "" { Json.Null } else { Json.str(baton) }).with("requests", .Arr(requests.clone()))
+    let q = http.ClientRequest.with_json_body(http.ClientRequest.post("$base/v2/pipeline"), body.encode())
+    if a.token != "" { q = http.ClientRequest.with_bearer(move q, a.token) ?? fail not_reached("the token has characters that it can't have") }
+    let r = http.Client.execute(http.ClientRequest.with_max_response_bytes(move q, TURSO_MAX_REPLY)) catch { e => fail not_reached("$e") }
+    let text = Json.parse_bytes(r.body) ?? Json.Null
+    if r.status != 200 {
+        let found = if text.get("error") is .Some(e) { refusal_of(e) } else { refusal_of(text) }
+        if found.message == "" { found.message = "the server answered ${r.status}" }
+        if found.code == "" { found.code = "HTTP" }
+        fail found
+    }
+    text
+}
+
+/// The result of request `i` of an answer.
+priv fn reply_at(answer: Json, i: u64) -> Json fails { Refusal } {
+    let list = member_list(answer, "results")
+    if i >= list.len() { fail not_reached("the answer is incomplete") }
+    if list[i].get("error") is .Some(e) { fail refusal_of(e) }
+    let .Some(r) = list[i].get("response") else { fail not_reached("the answer is incomplete") }
+    if r.get("result") is .Some(x) { x.to_owned() } else { Json.Null }
+}
+
+priv fn execute_request(stmt: Json) -> Json { Json.object().with("type", Json.str("execute")).with("stmt", stmt.clone()) }
+priv fn close_request() -> Json { Json.object().with("type", Json.str("close")) }
+
+/// Runs one statement outside of a transaction.
+priv fn run_alone(a: TursoAddress, stmt: Json) -> Json needs { http.Client } fails { Refusal } {
+    reply_at(send_pipeline(a, a.base, "", [execute_request(stmt), close_request()])?, 0)?
+}
+
+/// Runs a statement in a transaction, starting that first if it hasn't yet. The server runs every request of
+/// a pipeline whatever happens to those before it, so the two go as a batch, whose second step has a condition.
+priv fn run_in_stream(a: TursoAddress, mut s: RemoteStream, stmt: Json) -> Json needs { http.Client } fails { Refusal } {
+    let request = execute_request(stmt)
+    if s.begin != "" {
+        let first = Json.object().with("stmt", Json.object().with("sql", Json.str(s.begin)).with("want_rows", .Bool(false)))
+        let second = Json.object().with("condition", Json.object().with("type", Json.str("ok")).with("step", Json.int(0))).with("stmt", stmt.clone())
+        request = Json.object().with("type", Json.str("batch")).with("batch", Json.object().with("steps", .Arr([first, second])))
+    }
+    let answer = send_pipeline(a, s.base, s.baton, [request])?
+    s.baton = answer.text("baton") ?? ""
+    if answer.text("base_url") is .Some(u) {
+        if u.starts_with("http://") && a.base.starts_with("https://") { fail not_reached("the server names an address without TLS") }
+        if u != "" { s.base = trim_slash(u) }
+    }
+    let result = reply_at(answer, 0)?
+    if s.begin == "" { return result }
+    let errors = member_list(result, "step_errors")
+    let results = member_list(result, "step_results")
+    if errors.len() != 2 || results.len() != 2 { fail not_reached("the answer is incomplete") }
+    if !(errors[0] is .Null) { fail refusal_of(errors[0]) }
+    s.begin = ""
+    if !(errors[1] is .Null) { fail refusal_of(errors[1]) }
+    results[1].clone()
+}
+
+priv fn drop_tokens(move c: std.sync.Channel<bool>) { std.sync.Channel.release(move c) }
+priv fn drop_remote_streams(move m: std.sync.Mutex<Vec<RemoteStream>>) { let _ = std.sync.Mutex.into_inner(move m) }
+priv fn writing_token() -> std.sync.Channel<bool> {
+    let c = std.sync.Channel.new<bool>(1)
+    let _ = c.try_send(true)
+    move c
+}
+
+priv fn take_stream(all: std.sync.Mutex<Vec<RemoteStream>>, id: u64) -> Option<RemoteStream> {
+    all.with { mut list =>
+        for i in 0..list.len() { if list[i].id == id { return .Some(list.swap_remove(i) ?? return .None) } }
+        .None
+    }
+}
+
+/// Uses a database behind HTTP instead of the file if there is an address. Transactions of this server that
+/// write wait here for each other instead of being refused there.
+pub layer MaybeTurso(at: Option<TursoAddress>): sql.Db needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random } {
+    let all: std.sync.Mutex<Vec<RemoteStream>> = std.sync.Mutex.new([])
+    defer drop_remote_streams(move all)
+    let last: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let writer: std.sync.Channel<bool> = writing_token()
+    defer drop_tokens(move writer)
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let .Some(a) = at else { return sql.Db.run(tx, kind, s, params, stmt_id)? }
+        let stmt = encode_statement(s, params)?
+        match tx {
+            .Auto => {
+                let writes = !(kind is .Query)
+                if writes { let _ = writer.recv_timeout(TURSO_WAIT_NS) catch { _ => fail sql.Error.Busy } }
+                defer { if writes { let _ = writer.try_send(true) } }
+                let tries: u64 = 0
+                let until = std.sys.Clock.now() + TURSO_WAIT_NS
+                loop {
+                    match try run_alone(a, stmt) {
+                        .Ok(j) => { return read_result(j, kind)? },
+                        .Err(r) => {
+                            if !(r.error() is .Busy) || std.sys.Clock.now() > until { fail r.error() }
+                            wait_turn(tries)
+                            tries += 1
+                        },
+                    }
+                }
+            },
+            .In(id) => {
+                let st = take_stream(all, id) ?? fail sql.Error.Transaction
+                let tries: u64 = 0
+                let until = std.sys.Clock.now() + TURSO_WAIT_NS
+                loop {
+                    let begins = st.begin != ""
+                    match try run_in_stream(a, mut st, stmt) {
+                        .Ok(j) => {
+                            all.with { mut list => list.push(st) }
+                            return read_result(j, kind)?
+                        },
+                        .Err(r) => {
+                            // Another server is writing. Nothing has happened in this transaction yet.
+                            if begins && st.begin != "" && (r.error() is .Busy) && std.sys.Clock.now() < until {
+                                wait_turn(tries)
+                                tries += 1
+                                continue
+                            }
+                            if r.harmless() && st.baton != "" { all.with { mut list => list.push(st) } }
+                            else {
+                                if st.baton != "" { let _ = try send_pipeline(a, st.base, st.baton, [close_request()]) }
+                                if st.writes { let _ = writer.try_send(true) }
+                            }
+                            fail r.error()
+                        },
+                    }
+                }
+            },
+        }
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { if at is .Some(_) { fail sql.Error.Usage } else { sql.Db.run_batch(tx, ops)? } }
+    fn exec_script(s: str) fails { sql.Error } { if at is .Some(_) { fail sql.Error.Usage } else { sql.Db.exec_script(s)? } }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let .Some(a) = at else { return sql.Db.begin(mode)? }
+        let writes = !(mode is .ReadOnly | .Deferred)
+        if writes { let _ = writer.recv_timeout(TURSO_WAIT_NS) catch { _ => fail sql.Error.Busy } }
+        let id = last.fetch_add(1, .AcqRel) + 1
+        all.with { mut list => list.push(RemoteStream { id, baton: "", base: a.base.clone(), begin: if writes { "BEGIN IMMEDIATE" } else { "BEGIN" }, writes }) }
+        id
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let .Some(a) = at else { return sql.Db.commit(tx_id)? }
+        let st = take_stream(all, tx_id) ?? fail sql.Error.Transaction
+        defer { if st.writes { let _ = writer.try_send(true) } }
+        if st.begin != "" { return }
+        let done: Result<Json, Refusal> = try { reply_at(send_pipeline(a, st.base, st.baton, [execute_request(encode_statement("COMMIT", []) ?? fail not_reached("")), close_request()])?, 0)? }
+        match done { .Ok(_) => {}, .Err(r) => fail r.error() }
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        let .Some(a) = at else { return sql.Db.rollback(tx_id)? }
+        let st = take_stream(all, tx_id) ?? return
+        defer { if st.writes { let _ = writer.try_send(true) } }
+        if st.baton == "" { return }
+        // The server also rolls back when the stream closes.
+        let _ = try send_pipeline(a, st.base, st.baton, [execute_request(encode_statement("ROLLBACK", [])?), close_request()])
+    }
+}
+
+/// Asks the database for something simple, to say what is wrong before anything else fails.
+pub fn check_turso(a: TursoAddress) needs { http.Client } fails { Invalid } {
+    let asked = try run_alone(a, encode_statement("SELECT json_extract('{\"a\":1}', '$$.a') + mod(1, 1)", []) ?? bad("the database can't be asked")?)
+    if asked is .Err(r) { fail Invalid { message: "can't use the database at ${a.base}: ${r.message}" } }
+}
+
+/// Lets several servers on one database notice each other's changes, by a number in it that they look at
+/// every second. It is written after the change, so once a minute live queries run whatever it says.
+pub fn trade_by_number(news: std.sync.Atomic<u64>) needs { Live, Clockwork, sql.Db } {
+    let seen = ""
+    let rounds: u64 = 0
+    while !Clockwork.stopping() {
+        for _ in 0..4 { if !Clockwork.stopping() { pause_ms(250) } }
+        rounds += 1
+        if news.swap(0, .AcqRel) != 0 {
+            let told = try write_sql("INSERT INTO pbvex_state (key, value) VALUES ('changes', '1') ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(pbvex_state.value AS INTEGER) + 1 AS TEXT)", [])
+            if told is .Err(_) { let _ = news.fetch_or(1, .AcqRel) }
+        }
+        let now = (get_state("changes") ?? continue) ?? ""
+        if now != seen || rounds % 60 == 0 {
+            Live.touch()
+            Clockwork.wake()
+        }
+        seen = now
+    }
+}

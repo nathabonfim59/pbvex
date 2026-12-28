@@ -1,5 +1,8 @@
 # ADR 001: PBVex Deployment Protocol v1
 
+> Written for the server up to 0.7.1, which was a Go program built on PocketBase.
+> The protocol and the decision still hold; see [Upgrading](../../site/docs/upgrading.md).
+
 ## Status
 Accepted - protocol v1 compatibility contract.
 

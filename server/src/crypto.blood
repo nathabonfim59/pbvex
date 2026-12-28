@@ -1,0 +1,50 @@
+/// The hashing behind `crypto.subtle`. The prelude knows the rules of Web Crypto, and this does the arithmetic. It needs
+/// nothing from outside, so it runs in the engine without asking the server.
+namespace pbvex
+
+/// The most that one call takes, so that none takes long. `MAX_HASHED` in the prelude is the same.
+priv const MAX_HASHED: u64 = 4194304
+
+priv fn digest(hash: str, data: [u8]) -> Option<Vec<u8>> {
+    match hash {
+        "SHA-1" => .Some(std.crypto.sha1(data).to_vec()),
+        "SHA-256" => .Some(std.crypto.sha256(data).to_vec()),
+        "SHA-384" => .Some(std.crypto.sha384(data).to_vec()),
+        "SHA-512" => .Some(std.crypto.sha512(data).to_vec()),
+        _ => .None,
+    }
+}
+
+priv fn hmac(hash: str, key: [u8], data: [u8]) -> Option<Vec<u8>> {
+    match hash {
+        "SHA-1" => .Some(std.crypto.hmac_sha1(key, data).to_vec()),
+        "SHA-256" => .Some(std.crypto.hmac_sha256(key, data).to_vec()),
+        "SHA-384" => .Some(std.crypto.hmac_sha384(key, data).to_vec()),
+        "SHA-512" => .Some(std.crypto.hmac_sha512(key, data).to_vec()),
+        _ => .None,
+    }
+}
+
+/// Serves `digest` with a hash and data, `hmac` with a hash, a key and data, and `hmacVerify` with a signature after those.
+/// Gives nothing for calls that are about something else.
+pub fn hashing_call(args: Vec<ps.Value>) -> Option<ps.Return> {
+    let op: str = if args.len() > 0 { match args[0] { .Str { value, .. } => value.clone(), _ => "" } } else { "" }
+    let parts: u64 = match op { "digest" => 1, "hmac" => 2, "hmacVerify" => 3, _ => { return .None } }
+    if args.len() != parts + 2 { return .Some(throw("invalid value")) }
+    let hash: str = match args[1] { .Str { value, .. } => value.clone(), _ => "" }
+    let given: Vec<Vec<u8>> = []
+    for i in 2..args.len() {
+        match args[i] {
+            .Bytes { data } => {
+                if data.len() > MAX_HASHED { return .Some(throw("the data is too large")) }
+                given.push(data.clone())
+            },
+            _ => { return .Some(throw("invalid value")) },
+        }
+    }
+    let out = if parts == 1 { digest(hash, given[0]) } else { hmac(hash, given[0], given[1]) }
+    let .Some(sum) = out else { return .Some(throw("unknown hash")) }
+    if parts < 3 { return .Some(bytes_back(sum)) }
+    // Takes as long wherever the first difference is. How long a signature has to be is no secret.
+    .Some(text_back(if std.crypto.ct_eq(sum, given[2]) { "true" } else { "false" }))
+}

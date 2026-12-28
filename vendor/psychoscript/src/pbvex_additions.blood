@@ -1,0 +1,5 @@
+/// Small public helpers PBVex needs from the engine.
+namespace ps
+
+/// A number as `String(x)` writes it.
+pub fn ps.number_text(x: f64) -> str { val_f64_to_str(x) }

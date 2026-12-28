@@ -1,0 +1,69 @@
+/// Says what is wrong with a document, in words that never hold its values.
+namespace pbvex
+
+/// What a validator accepts, such as `a string or null`.
+pub fn expected(v: Json) -> str {
+    match v.text("type") ?? "" {
+        "string" => "a string", "number" | "float64" => "a number", "boolean" => "a boolean", "null" => "null", "int64" => "an int64", "bytes" => "bytes",
+        "image" => "an image", "array" => "an array", "object" => "an object", "record" => "a record", "any" => "any value",
+        "id" => "an id of table \"${v.text("tableName") ?? ""}\"",
+        "literal" => if v.get("value") is .Some(x) { cut_text(x.encode(), 80) } else { "a literal" },
+        "optional" | "defaulted" => if v.get("validator") is .Some(x) { expected(x) } else { "a value" },
+        "union" => {
+            let list: Vec<str> = []
+            if v.get("validators") is .Some(.Arr(branches)) { for b in branches { let one = expected(b); if !list.contains(one) { list.push(one) } } }
+            if list.len() > 8 { "one of ${list.len()} kinds of values" } else { std.text.join(list, " or ") }
+        },
+        _ => "a value of a kind that this server doesn't know",
+    }
+}
+
+priv fn found_kind(v: Json) -> str {
+    match v {
+        .Null => "null", .Bool(_) => "a boolean", .Num(_) => "a number", .Str(_) => "a string", .Arr(_) => "an array",
+        .Obj(_) => if is_special(v, "$$integer", .Some(8)) { "an int64" } else if is_special(v, "$$bytes", .None) { "bytes" } else { "an object" },
+    }
+}
+
+/// The first thing that keeps a document from fitting `fields`, or `None` when no single field does.
+///
+/// A field that the schema doesn't have is only named when `known` has it, which are the fields of an earlier
+/// schema: names that come from stored values stay out. Without `known`, whoever sent the document reads this.
+pub fn explain_document(fields: Json, doc: Json, known: Option<Json>) -> Option<str> needs { IdCheck } { explain_fields(fields, doc, known, "", 0) }
+
+priv fn explain_fields(fields: Json, doc: Json, known: Option<Json>, path: str, depth: u64) -> Option<str> needs { IdCheck } {
+    let .Obj(members) = doc else { return .Some("expected an object, found ${found_kind(doc)}") }
+    let .Obj(shape) = fields else { return .None }
+    if depth > MAX_DEPTH { return .None }
+    for m in members {
+        if depth == 0 && (m.key == "_id" || m.key == "_creationTime") { return .Some("field \"${m.key}\": the server sets it") }
+        if fields.get(m.key) is .Some(_) { continue }
+        let named = if known is .Some(k) { k.get(m.key) is .Some(_) } else { true }
+        return .Some(if named { "field \"$path${cut_text(m.key, 128)}\": the schema doesn't have it" } else if path == "" { "it has a field that the schema doesn't have" } else { "field \"${path[0..path.len() - 1]}\": it has a field that the schema doesn't have" })
+    }
+    for f in shape {
+        let name = "$path${f.key}"
+        let b = Budget {}
+        let .Some(v) = doc.get(f.key) else {
+            if (try normalize(mut b, f.value, .None, depth + 1)) is .Err(_) { return .Some("field \"$name\": missing, expected ${expected(f.value)}") }
+            continue
+        }
+        if (try normalize(mut b, f.value, .Some(v.to_owned()), depth + 1)) is .Ok(_) { continue }
+        let inner = unwrap_validator(f.value)
+        if inner.text("type") == .Some("object") && v is .Obj(_) {
+            if validator_shape(inner) is .Some(s) {
+                let before: Option<Json> = .None
+                if known is .Some(k) {
+                    before = .Some(Json.object())
+                    if k.get(f.key) is .Some(old) { if validator_shape(unwrap_validator(old)) is .Some(o) { before = .Some(o) } }
+                }
+                if explain_fields(s, v, before, "$name.", depth + 1) is .Some(why) { return .Some(why) }
+            }
+        }
+        let want = expected(f.value)
+        let got = found_kind(v)
+        if inner.text("type") == .Some("id") && v is .Str(_) { got = "a string that isn't one" }
+        return .Some(if got == want { "field \"$name\": something in it doesn't fit, expected $want" } else { "field \"$name\": expected $want, found $got" })
+    }
+    .None
+}

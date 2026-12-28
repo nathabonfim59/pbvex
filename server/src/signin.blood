@@ -1,0 +1,179 @@
+/// How the accounts of a group can sign up and sign in, as administrators see and change it.
+namespace pbvex
+
+/// Whether anybody can create an account. Administrators always can, and nobody else makes administrators.
+pub fn sign_up_open(g: Group) -> bool { g.id != ADMINS_ID && rule_allows(g, "createRule", .None) }
+
+priv const MIN_SIGN_IN_SECONDS: i64 = 10
+priv const MAX_SIGN_IN_SECONDS: i64 = 86400
+priv const MIN_CODE_DIGITS: i64 = 6
+priv const MAX_CODE_DIGITS: i64 = 32
+/// What a provider's `authURL`, `tokenURL` and `userInfoURL` are. Only OpenID Connect needs them, as it has no addresses of its own.
+priv const PROVIDER_URLS: [str; 3] = ["authURL", "tokenURL", "userInfoURL"]
+
+/// The settings without any secrets.
+priv fn settings_of(g: Group) -> Json {
+    let (otp, mfa, oauth) = (g.option("otp"), g.option("mfa"), g.option("oauth2"))
+    let providers: Vec<Json> = []
+    for c in member_list(oauth, "providers") {
+        let known = known_provider(c.text("name") ?? "") ?? continue
+        let own = c.text("displayName") ?? ""
+        let out = Json.object().with("name", Json.str(known.name)).with("clientId", Json.str(c.text("clientId") ?? "")).with("displayName", Json.str(if own != "" { own } else { known.title })).with("hasSecret", .Bool((c.text("clientSecret") ?? "") != ""))
+        for u in PROVIDER_URLS { out.set(u, Json.str(c.text(u) ?? "")) }
+        providers.push(out)
+    }
+    Json.object().with("signUp", Json.str(if sign_up_open(g) { "open" } else { "closed" })).with("selfDelete", .Bool(g.id == ADMINS_ID || own_allowed(g, "deleteRule")))
+        .with("password", Json.object().with("enabled", .Bool(enabled(g.option("passwordAuth")))))
+        .with("otp", Json.object().with("enabled", .Bool(enabled(otp))).with("duration", .Num(otp.num("duration") ?? 180.0)).with("length", .Num(otp.num("length") ?? 8.0)))
+        .with("mfa", Json.object().with("enabled", .Bool(enabled(mfa))).with("duration", .Num(mfa.num("duration") ?? 600.0)))
+        .with("oauth2", Json.object().with("enabled", .Bool(enabled(oauth))).with("providers", .Arr(providers)))
+}
+
+/// The members of an object in the settings, which can only be these.
+priv fn part_members(j: Json, part: str, allowed: Vec<str>) -> Vec<Member> fails { ApiError } {
+    let .Obj(members) = j else { return bad_ask("$part must be an object.")? }
+    for m in members { if !allowed.contains(m.key) { return bad_ask("Unknown member \"${cut_text(m.key, 64)}\" in $part.")? } }
+    members.clone()
+}
+
+priv fn whole_between(v: Json, what: str, least: i64, most: i64) -> Json fails { ApiError } {
+    if v is .Num(n) { if n >= least.to_f64() && n <= most.to_f64() && n.to_i64().to_f64() == n { return .Num(n) } }
+    bad_ask("$what must be a whole number from $least to $most.")?
+}
+
+/// One short line of text.
+priv fn plain_line(v: Json, what: str, most: u64) -> str fails { ApiError } {
+    let .Str(s) = v else { return bad_ask("$what must be text.")? }
+    if s.len() > most { return bad_ask("$what can have at most $most bytes.")? }
+    for c in s.chars() { if c < 32 || (c >= 127 && c < 160) { return bad_ask("$what can't have control characters.")? } }
+    s.trim().clone()
+}
+
+/// An address of a provider, or empty for its usual one. Secrets go there, so it has to use TLS unless it is on this machine.
+priv fn provider_url(v: Json, what: str) -> str fails { ApiError } {
+    let s = plain_line(v, what, 1024)?
+    if s == "" { return s }
+    let near = s.starts_with("http://127.0.0.1:") || s.starts_with("http://127.0.0.1/") || s.starts_with("http://localhost:") || s.starts_with("http://localhost/")
+    if !(s.starts_with("https://") && s.len() > 8) && !near { return bad_ask("$what must be an https address.")? }
+    for b in std.bytes.of_str(s) { if b <= ' ' || b > '~' || b == '"' || b == '<' || b == '>' || b == '\\' || b == '#' { return bad_ask("$what isn't a valid address.")? } }
+    s
+}
+
+priv fn read_provider(now: Vec<Json>, given: Json) -> Json fails { ApiError } {
+    // `hasSecret` is only for reading, but sending back what was read is fine.
+    let members = part_members(given, "a provider", ["name", "clientId", "clientSecret", "displayName", "hasSecret", "authURL", "tokenURL", "userInfoURL"])?
+    let name = given.text("name") ?? ""
+    let known = known_provider(name) ?? bad_ask("Unknown provider \"${cut_text(name, 64)}\". Known are google, github, discord, microsoft, oidc, oidc2 and oidc3.")?
+    let out = Json.object().with("name", Json.str(name))
+    for c in now { if c.text("name") == .Some(name.clone()) { out = c.clone() } }
+    let was = out.text("tokenURL") ?? ""
+    let fresh = false
+    for m in members {
+        let what = "$name.${m.key}"
+        match m.key.clone() {
+            "clientId" => out.set("clientId", Json.str(plain_line(m.value, what, 512)?)),
+            "displayName" => out.set("displayName", Json.str(if m.value is .Null { "" } else { plain_line(m.value, what, 100)? })),
+            "clientSecret" => {
+                let secret = plain_line(m.value, what, 4096)?
+                if secret == "" { return bad_ask("$what can't be empty. Leave it out to keep the one that is stored.")? }
+                out.set("clientSecret", Json.str(secret))
+                fresh = true
+            },
+            "authURL" | "tokenURL" | "userInfoURL" => out.set(m.key, Json.str(if m.value is .Null { "" } else { provider_url(m.value, what)? })),
+            _ => {},
+        }
+    }
+    if (out.text("clientId") ?? "") == "" { return bad_ask("$name needs a clientId.")? }
+    if (out.text("clientSecret") ?? "") == "" { return bad_ask("$name needs a clientSecret.")? }
+    // Otherwise the stored secret could be read by having it sent somewhere else.
+    if !fresh && (out.text("tokenURL") ?? "") != was { return bad_ask("$name needs its clientSecret again when tokenURL changes.")? }
+    if known.token == "" { for u in PROVIDER_URLS { if (out.text(u) ?? "") == "" { return bad_ask("$name needs $u.")? } } }
+    out
+}
+
+/// Changes a part that has `enabled` and numbers.
+priv fn change_part(mut g: Group, part: str, given: Json, allowed: Vec<str>) fails { ApiError } {
+    let option = if part == "password" { "passwordAuth" } else { part.clone() }
+    let out = g.option(option)
+    let what = "settings.$part"
+    for m in part_members(given, what, allowed)? {
+        match m.key.clone() {
+            "enabled" => { if !(m.value is .Bool(_)) { return bad_ask("$what.enabled must be true or false.")? }; out.set("enabled", m.value.clone()) },
+            "duration" => out.set("duration", whole_between(m.value, "$what.duration", MIN_SIGN_IN_SECONDS, MAX_SIGN_IN_SECONDS)?),
+            "length" => out.set("length", whole_between(m.value, "$what.length", MIN_CODE_DIGITS, MAX_CODE_DIGITS)?),
+            "providers" => {
+                let .Arr(list) = m.value else { return bad_ask("$what.providers must be a list.")? }
+                let now = member_list(out, "providers")
+                let made: Vec<Json> = []
+                let names: Vec<str> = []
+                for p in list {
+                    let one = read_provider(now, p)?
+                    let name = one.text("name") ?? ""
+                    if names.contains(name) { return bad_ask("The provider $name is there twice.")? }
+                    names.push(name)
+                    made.push(one)
+                }
+                out.set("providers", .Arr(made))
+            },
+            _ => {},
+        }
+    }
+    if part == "password" && enabled(out) && strings(out, "identityFields").len() == 0 { out.set("identityFields", .Arr([Json.str("email")])) }
+    g.options.set(option, out)
+}
+
+/// Changes how accounts sign up and in. What is left out stays as it is.
+priv fn change_settings(mut g: Group, given: Json, mail: bool) fails { ApiError } {
+    let methods = false
+    for m in part_members(given, "settings", ["signUp", "selfDelete", "password", "otp", "mfa", "oauth2"])? {
+        match m.key.clone() {
+            "signUp" => {
+                let to = if m.value is .Str(s) { s.clone() } else { "" }
+                if to != "open" && to != "closed" { return bad_ask("settings.signUp must be \"open\" or \"closed\".")? }
+                if to == "open" && g.id == ADMINS_ID { return bad_ask("Only administrators can add administrators.")? }
+                g.options.set("createRule", if to == "open" { Json.str("") } else { Json.Null })
+            },
+            "selfDelete" => {
+                let .Bool(on) = m.value else { return bad_ask("settings.selfDelete must be true or false.")? }
+                if !on && g.id == ADMINS_ID { return bad_ask("Administrators can always delete accounts.")? }
+                g.options.set("deleteRule", if on { Json.str("") } else { Json.Null })
+            },
+            "password" => { change_part(mut g, "password", m.value, ["enabled"])?; methods = true },
+            "otp" => { change_part(mut g, "otp", m.value, ["enabled", "duration", "length"])?; methods = true },
+            "mfa" => { change_part(mut g, "mfa", m.value, ["enabled", "duration"])?; methods = true },
+            "oauth2" => { change_part(mut g, "oauth2", m.value, ["enabled", "providers"])?; methods = true },
+            _ => {},
+        }
+    }
+    if methods { check_ways_in(g, mail)? }
+}
+
+/// Refuses settings that nobody could sign in with.
+priv fn check_ways_in(g: Group, mail: bool) fails { ApiError } {
+    let password = enabled(g.option("passwordAuth"))
+    let otp = enabled(g.option("otp"))
+    let oauth = g.option("oauth2")
+    let sites = false
+    if enabled(oauth) { for p in member_list(oauth, "providers") { if provider_of(g, p.text("name") ?? "") is .Some(_) { sites = true } } }
+    if enabled(oauth) && !sites { return bad_ask("settings.oauth2 needs at least one provider before it can be enabled.")? }
+    // The command line can only set a new password, so that has to be a way back in.
+    if g.id == ADMINS_ID && !password { return bad_ask("Administrators must be able to sign in with a password.")? }
+    let ways: u64 = (if password { 1 } else { 0 }) + (if otp && mail { 1 } else { 0 }) + (if sites { 1 } else { 0 })
+    let hint = if otp && !mail { " One-time codes don't count, because this server has no mail server to send them." } else { "" }
+    if ways == 0 { return bad_ask("Nobody could sign in with these settings. Leave at least one way enabled.$hint")? }
+    // The dashboard's own sign-in knows passwords and codes only.
+    if g.id == ADMINS_ID && enabled(g.option("mfa")) && !(otp && mail) { return bad_ask("Administrators need one-time codes for a second step. Other sites don't count, because the dashboard can't sign in with them.$hint")? }
+    if enabled(g.option("mfa")) && ways < 2 { return bad_ask("A second step needs two ways to sign in, or nobody could finish.$hint")? }
+}
+
+/// Lets administrators sign in with just a password again.
+pub fn reset_admin_sign_in() needs { sql.Db } fails { sql.Error, Invalid } {
+    let g = find_group(ADMINS)? ?? bad("there are no administrators")?
+    let (password, mfa) = (g.option("passwordAuth"), g.option("mfa"))
+    password.set("enabled", .Bool(true))
+    password.set("identityFields", .Arr([Json.str("email")]))
+    mfa.set("enabled", .Bool(false))
+    g.options.set("passwordAuth", password)
+    g.options.set("mfa", mfa)
+    save_group(g)?
+}

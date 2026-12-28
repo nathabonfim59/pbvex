@@ -1,0 +1,850 @@
+/// Where documents live. Each table of the schema is one SQL table with the document as JSON, its sort
+/// keys as JSON for filters, and one more column for each field that an index uses.
+namespace pbvex
+
+/// What one function invocation can reach of the database, and what its cursors are bound to.
+pub struct Scope {
+    pub deployment: str
+    pub space: str
+    pub schema: Json
+    pub keys: KeyRing
+    pub writable: bool
+    pub function: str
+    pub args: Json
+    /// The most bytes one query may return.
+    pub max_bytes: u64
+}
+
+pub const MAX_ITEMS: u64 = 1024
+priv const MAX_DOCUMENT_BYTES: u64 = 1048576
+priv const MAX_KEYS_BYTES: u64 = 4194304
+
+priv fn bad<T>(message: str) -> T fails { Invalid } { fail Invalid { message: message.clone() } }
+
+/// Accepts ids that this server signed for a table of the scope.
+pub layer ScopeIds(scope: Scope): IdCheck {
+    fn valid(id: str, table: str) -> bool {
+        if schema_table(scope.schema, table) is .None { return false }
+        if scope.keys.open_id(scope.space, id) is .Some(p) { p.table == table } else { false }
+    }
+}
+
+/// Runs a statement whose affected row count doesn't matter.
+pub fn write_sql(s: str, params: [sql.Val]) needs { sql.Db } fails { sql.Error } { let _ = sql.exec(s, params)? }
+
+// --- setting up ---
+
+pub fn create_system_tables() needs { sql.Db } fails { sql.Error } {
+    create_table("CREATE TABLE IF NOT EXISTS pbvex_state (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)")?
+    create_table("CREATE TABLE IF NOT EXISTS pbvex_tables (name TEXT PRIMARY KEY NOT NULL, space TEXT NOT NULL, logical TEXT NOT NULL, fields TEXT NOT NULL)")?
+}
+
+pub fn get_state(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT value FROM pbvex_state WHERE key = ?1", [sql.text(key)])?
+}
+
+pub fn set_state(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    write_sql("INSERT INTO pbvex_state (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [sql.text(key), sql.text(value)])?
+}
+
+/// A random record id: 15 characters of `a-z0-9`.
+pub fn random_id() -> str needs { std.sys.Random } fails { std.os.Errno } { random_text(15, "abcdefghijklmnopqrstuvwxyz0123456789")? }
+
+/// Random text of `n` characters of `letters`, each equally likely.
+pub fn random_text(n: u64, letters: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.with_capacity(n)
+    let limit = 256 - 256 % letters.len()
+    while out.len() < n {
+        for b in std.sys.Random.bytes(n * 2)? {
+            if b.to_u64() < limit && out.len() < n { out.push_byte(letters.byte(b.to_u64() % letters.len())) }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Loads the signing keys, making them the first time.
+pub fn load_keys() -> KeyRing needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Invalid } {
+    if get_state("id_secret")? is .None {
+        let cursor = b64url(std.sys.Random.bytes(32)?)
+        set_state("legacy_space", random_id()?)?
+        set_state("cursor_key", "1")?
+        set_state("cursor_secret", cursor)?
+        set_state("cursor_previous", "")?
+        set_state("id_key", "1")?
+        set_state("id_legacy", cursor)?
+        set_state("id_secret", b64url(std.sys.Random.bytes(32)?))?
+    }
+    let ring = KeyRing {
+        legacy_space: get_state("legacy_space")? ?? "",
+        cursor_key: std.num.parse_u64(get_state("cursor_key")? ?? "") ?? 0,
+        cursor: b64url_decode(get_state("cursor_secret")? ?? "") ?? [],
+        cursor_previous: b64url_decode(get_state("cursor_previous")? ?? "") ?? [],
+        id_key: std.num.parse_u64(get_state("id_key")? ?? "") ?? 0,
+        id: b64url_decode(get_state("id_secret")? ?? "") ?? [],
+        id_legacy: b64url_decode(get_state("id_legacy")? ?? "") ?? [],
+    }
+    if ring.cursor_key < 1 || ring.id_key < 1 || ring.cursor.len() < 32 || ring.id.len() < 32 { return bad("the signing keys in the database are damaged")? }
+    ring
+}
+
+/// The SQL table of a table. Names differ only in case at most once, which activation makes sure of.
+pub fn physical_name(space: str, table: str) -> str {
+    if space == ROOT_NAMESPACE { "t_$table" } else { "${space}_$table" }
+}
+
+/// The column that holds the sort key of an indexed field.
+priv fn key_column(field: str) -> str { "k_${sha256_hex(std.bytes.of_str(field))[0..24]}" }
+
+/// The fields that some index of a table uses.
+pub fn indexed_fields(table: Json) -> Vec<str> {
+    let out: Vec<str> = []
+    if table.get("indexes") is .Some(.Arr(indexes)) {
+        for x in indexes {
+            if x.get("fields") is .Some(.Arr(fields)) {
+                for f in fields { if f is .Str(name) { if !out.contains(name) { out.push(name.clone()) } } }
+            }
+        }
+    }
+    out
+}
+
+/// The indexed fields a SQL table has columns for now, or `None` when there is no such table.
+priv fn live_fields(physical: str) -> Option<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let text = sql.scalar_opt<str>("SELECT fields FROM pbvex_tables WHERE name = ?1", [sql.text(physical)])? ?? return .None
+    let out: Vec<str> = []
+    if (Json.parse(text) ?? Json.Null) is .Arr(items) {
+        for x in items { if x is .Str(f) { out.push(f.clone()) } }
+    }
+    .Some(out)
+}
+
+/// Creates a table, or changes its columns and indexes to what the schema asks for. Rows keep their
+/// documents, and new columns are filled from the stored sort keys.
+pub fn reshape_table(space: str, table: Json) needs { sql.Db } fails { sql.Error } {
+    let logical = table.text("tableName") ?? ""
+    let name = physical_name(space, logical)
+    let table_sql = quote_name(name)
+    let pg = on_postgres()
+    let wanted = indexed_fields(table)
+    let before = live_fields(name)?
+    let had: Vec<str> = []
+    if before is .Some(f) { had = f.clone() } else {
+        create_table("CREATE TABLE $table_sql (id TEXT PRIMARY KEY NOT NULL, created TEXT NOT NULL, data TEXT NOT NULL, ord TEXT NOT NULL)")?
+        write_sql("CREATE INDEX ${quote_name("i_${name}_created")} ON $table_sql (created, id)", [])?
+    }
+    for index in index_names(name)? { write_sql("DROP INDEX \"$index\"", [])? }
+    for f in had { if !wanted.contains(f) { write_sql("ALTER TABLE $table_sql DROP COLUMN ${key_column(f)}", [])? } }
+    for f in wanted {
+        if had.contains(f) { continue }
+        create_table("ALTER TABLE $table_sql ADD COLUMN ${key_column(f)} TEXT")?
+        write_sql("UPDATE $table_sql SET ${key_column(f)} = COALESCE(${json_text(pg, "ord", [f.clone()])}, '00')", [])?
+    }
+    if table.get("indexes") is .Some(.Arr(indexes)) {
+        for x in indexes {
+            let columns = ""
+            if x.get("fields") is .Some(.Arr(fields)) {
+                for f in fields { if f is .Str(field) { columns.push("${key_column(field)}, ") } }
+            }
+            write_sql("CREATE INDEX ${quote_name("x_${name}_${x.text("name") ?? ""}")} ON $table_sql (${columns}created, id)", [])?
+        }
+    }
+    let list: Vec<Json> = []
+    for f in wanted { list.push(Json.str(f)) }
+    write_sql("INSERT INTO pbvex_tables (name, space, logical, fields) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (name) DO UPDATE SET fields = excluded.fields", [sql.text(name), sql.text(space), sql.text(logical), sql.text(Json.Arr(list).encode())])?
+}
+
+// --- documents ---
+
+@derive(sql.Row)
+priv struct Stored { id: str, created: str, data: str, keys: str }
+
+priv fn Scope.table(s: Scope, name: str) -> view Json from { s } fails { Invalid } {
+    let .Some(t) = schema_table(s.schema, name) else { fail Invalid { message: "invalid table" } }
+    t
+}
+
+priv fn table_fields(t: Json) -> Json {
+    if t.get("fields") is .Some(f) { f.to_owned() } else { Json.object() }
+}
+
+/// A stored document as the function sees it. Stored text is canonical, so it needs no parsing.
+priv fn Scope.document(s: Scope, table: str, row: Stored) -> str {
+    let head = "{\"_creationTime\":${parse_stamp(row.created) ?? 0},\"_id\":\"${s.keys.sign_id(s.space, table, row.id)}\""
+    if row.data == "{}" { "$head}" } else { "$head,${row.data[1..row.data.len()]}" }
+}
+
+priv fn Scope.find(s: Scope, id: str) -> (OpaqueId, Option<Stored>) needs { sql.Db } fails { Invalid } {
+    let p = s.keys.open_id(s.space, id) ?? bad("invalid id")?
+    s.table(p.table)?
+    let row = sql.query_opt<Stored>("SELECT id, created, data, '' AS keys FROM ${quote_name(physical_name(s.space, p.table))} WHERE id = ?1", [sql.text(p.raw)]) ?? bad("database unavailable")?
+    (p, row)
+}
+
+/// The document with this id as JSON text, or `null`.
+pub fn Scope.get(s: Scope, id: str) -> str needs { sql.Db } fails { Invalid } {
+    let (p, row) = s.find(id)?
+    if row is .Some(r) { s.document(p.table, r) } else { "null" }
+}
+
+pub fn Scope.normalize_id(s: Scope, table: str, id: str) -> Json fails { Invalid } {
+    s.table(table)?
+    if s.keys.open_id(s.space, id) is .Some(p) { if p.table == table { return Json.str(id) } }
+    Json.Null
+}
+
+@derive(sql.Row)
+pub struct RawRow { pub id: str, pub created: str, pub data: str }
+
+/// Every row of a table, or none if there is no such table yet.
+pub fn all_rows(space: str, table: str) -> Vec<RawRow> needs { sql.Db } fails { sql.Error } {
+    let name = physical_name(space, table)
+    if live_fields(name)? is .None { return [] }
+    sql.query_as<RawRow>("SELECT id, created, data FROM ${quote_name(name)} ORDER BY id", [])?
+}
+
+pub fn count_rows(space: str, table: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    let name = physical_name(space, table)
+    if live_fields(name)? is .None { return 0 }
+    sql.scalar<i64>("SELECT count(*) FROM ${quote_name(name)}", [])?.to_u64()
+}
+
+/// Checks a document against the schema and writes it over a row. Returns how much text was stored.
+pub fn Scope.rewrite(s: Scope, table: str, raw: str, doc: Json) -> u64 needs { sql.Db } fails { Invalid } {
+    let w = s.prepare(table, doc)?
+    let sets = "data = ?2, ord = ?3"
+    let values: Vec<sql.Val> = [sql.text(raw), sql.text(w.data), sql.text(w.ord)]
+    for i in 0..w.columns.len() {
+        sets.push(", ${w.columns[i]} = ?${i + 4}")
+        values.push(w.keys[i].clone())
+    }
+    write_sql("UPDATE ${quote_name(physical_name(s.space, table))} SET $sets WHERE id = ?1", values) ?? fail Invalid { message: "write failed" }
+    w.data.len() + w.ord.len()
+}
+
+/// A document ready to be written: its canonical text, its sort keys, and the values of the key columns.
+priv struct Prepared {
+    data: str
+    ord: str
+    columns: Vec<str>
+    keys: Vec<sql.Val>
+}
+
+priv fn Scope.prepare(s: Scope, table: str, doc: Json) -> Prepared needs { sql.Db } fails { Invalid } {
+    let fields = table_fields(s.table(table)?)
+    provide { ScopeIds(s) } {
+        let clean = normalize_document(fields, doc)?
+        let order = order_data(fields, clean) catch { Invalid { .. } => bad("invalid indexed value")? }
+        let data = clean.canonical()
+        let ord = order.canonical()
+        if data.len() > MAX_DOCUMENT_BYTES || ord.len() > MAX_KEYS_BYTES { return bad("write failed: the document is too large")? }
+        let columns: Vec<str> = []
+        let keys: Vec<sql.Val> = []
+        // The live columns can belong to a newer deployment than this one.
+        let live = (live_fields(physical_name(s.space, table)) ?? bad("write failed")?) ?? bad("write failed")?
+        for f in live {
+            columns.push(key_column(f))
+            keys.push(sql.text(order.text(f) ?? "00"))
+        }
+        if on_postgres() { check_index_sizes(s.table(table)?, order)? }
+        Prepared { data, ord, columns, keys }
+    }
+}
+
+/// Refuses values that don't fit into an index entry, with a reason instead of the database's refusal.
+priv fn check_index_sizes(table: Json, order: Json) fails { Invalid } {
+    let .Some(.Arr(indexes)) = table.get("indexes") else { return }
+    for x in indexes {
+        let size: u64 = 0
+        if x.get("fields") is .Some(.Arr(fields)) { for f in fields { if f is .Str(name) { size += (order.text(name) ?? "00").len() } } }
+        if size > MAX_INDEX_BYTES { return bad("the values of index \"${x.text("name") ?? ""}\" are too long for Postgres: $size bytes as sort keys, and at most $MAX_INDEX_BYTES fit")? }
+    }
+}
+
+priv fn Scope.must_write(s: Scope) fails { Invalid } { if !s.writable { return bad("read-only database")? } }
+
+pub fn Scope.insert(s: Scope, table: str, doc: Json) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Invalid } {
+    s.must_write()?
+    let p = s.prepare(table, doc)?
+    let raw = random_id() ?? bad("write failed")?
+    let names = "id, created, data, ord"
+    let marks = "?1, ?2, ?3, ?4"
+    let values: Vec<sql.Val> = [sql.text(raw), sql.text(stamp(now_ms())), sql.text(p.data), sql.text(p.ord)]
+    for i in 0..p.columns.len() {
+        names.push(", ${p.columns[i]}")
+        marks.push(", ?${i + 5}")
+        values.push(p.keys[i].clone())
+    }
+    write_sql("INSERT INTO ${quote_name(physical_name(s.space, table))} ($names) VALUES ($marks)", values) ?? bad("write failed")?
+    s.keys.sign_id(s.space, table, raw)
+}
+
+pub fn Scope.update(s: Scope, id: str, change: Json, replace: bool) needs { sql.Db } fails { Invalid } {
+    s.must_write()?
+    let (p, found) = s.find(id)?
+    let row = found ?? bad("document not found")?
+    if change.get("_id") is .Some(_) || change.get("_creationTime") is .Some(_) { return bad("system fields are immutable")? }
+    let doc: Json = if replace { change.clone() } else { Json.parse(row.data)? }
+    if !replace { if change is .Obj(members) { for m in members { doc.set(m.key, m.value.clone()) } } }
+    let _ = s.rewrite(p.table, p.raw, doc)?
+}
+
+pub fn Scope.delete(s: Scope, id: str) needs { sql.Db } fails { Invalid } {
+    s.must_write()?
+    let (p, found) = s.find(id)?
+    if found is .None { return bad("document not found")? }
+    write_sql("DELETE FROM ${quote_name(physical_name(s.space, p.table))} WHERE id = ?1", [sql.text(p.raw)]) ?? fail Invalid { message: "delete failed" }
+}
+
+// --- queries ---
+
+priv struct Bound { field: str, op: str, key: str }
+
+priv struct Plan {
+    table: str
+    index: str
+    fields: Vec<str>
+    bounds: Vec<Bound>
+    /// The filter expression, or `Null`.
+    filter: Json
+    desc: bool
+}
+
+pub fn Scope.check_table(s: Scope, name: str) fails { Invalid } { let _ = s.table(name)? }
+
+/// Checks an index and its range as soon as `withIndex` is called.
+pub fn Scope.check_index(s: Scope, q: Json) fails { Invalid } { let _ = s.plan(q)? }
+
+pub fn Scope.check_filter(s: Scope, q: Json) fails { Invalid } { let _ = s.plan(q)? }
+
+priv fn Scope.plan(s: Scope, q: Json) -> Plan fails { Invalid } {
+    let table = q.text("table") ?? ""
+    let t = s.table(table)?
+    let out = Plan { table, index: "", fields: [], bounds: [], filter: Json.Null, desc: q.text("order") == .Some("desc") }
+    if q.get("index") is .Some(index) {
+        out.index = index.text("name") ?? ""
+        let found = false
+        if t.get("indexes") is .Some(.Arr(indexes)) {
+            for x in indexes {
+                if x.text("name") != .Some(out.index.clone()) { continue }
+                found = true
+                if x.get("fields") is .Some(.Arr(fields)) { for f in fields { if f is .Str(name) { out.fields.push(name.clone()) } } }
+            }
+        }
+        if !found { return bad("invalid index")? }
+        if index.get("range") is .Some(.Arr(range)) { out.bounds = s.bounds(table_fields(t), out.fields, range)? }
+    }
+    if q.get("filter") is .Some(f) {
+        let nodes: u64 = 0
+        let info = expression_info(table_fields(t), f, 0, mut nodes)?
+        if info.kind != "boolean" || info.nullable { return bad("filter must return a boolean expression")? }
+        out.filter = f.to_owned()
+    }
+    out
+}
+
+priv fn Scope.bounds(s: Scope, validators: Json, fields: Vec<str>, range: Vec<Json>) -> Vec<Bound> fails { Invalid } {
+    let equal: Vec<Bound> = []
+    let lower: Option<Bound> = .None
+    let upper: Option<Bound> = .None
+    for x in range {
+        let field = x.text("field") ?? ""
+        let op = x.text("op") ?? ""
+        if equal.len() >= fields.len() || field != fields[equal.len()] { return bad("invalid index field order")? }
+        let validator = field_validator(validators, field) ?? bad("invalid field")?
+        let .Some(value) = x.get("value") else { return bad("invalid index value")? }
+        let ranged = lower is .Some(_) || upper is .Some(_)
+        if op == "eq" && ranged { return bad("equality after range")? }
+        let key: str = ""
+        provide { ScopeIds(s) } { key = order_key(validator, value) catch { Invalid { .. } => bad("invalid index value")? } }
+        let b = Bound { field, op: op.clone(), key }
+        match op {
+            "eq" => equal.push(b),
+            "gt" | "gte" => {
+                if lower is .Some(_) { return bad("duplicate lower bound")? }
+                lower = .Some(b)
+            },
+            "lt" | "lte" => {
+                if upper is .Some(_) { return bad("duplicate upper bound")? }
+                upper = .Some(b)
+            },
+            _ => { return bad("invalid index range")? },
+        }
+    }
+    if range.len() == 0 { return bad("index callback must specify a range")? }
+    if lower is .Some(b) { equal.push(b) }
+    if upper is .Some(b) { equal.push(b) }
+    equal
+}
+
+/// What a filter expression evaluates to. `kind` is a protocol type, `union`, `any` or `complex`.
+priv struct Info { kind: str, nullable: bool }
+
+priv fn info(kind: str, nullable: bool) -> Info { Info { kind: kind.clone(), nullable } }
+
+priv fn literal_info(v: Json) -> Info {
+    match v {
+        .Null => info("null", true),
+        .Bool(_) => info("boolean", false),
+        .Num(_) => info("number", false),
+        .Str(_) => info("string", false),
+        .Arr(_) => info("complex", false),
+        .Obj(_) => if is_special(v, "$$integer", .Some(8)) { info("int64", false) } else if is_special(v, "$$bytes", .None) { info("bytes", false) } else { info("complex", false) },
+    }
+}
+
+priv fn validator_info(v: Json, depth: u64) -> Info {
+    let unknown = info("unknown", true)
+    if depth > MAX_DEPTH { return unknown }
+    match v.text("type") ?? "" {
+        "optional" => if v.get("validator") is .Some(x) { info(validator_info(x, depth + 1).kind, true) } else { unknown },
+        "defaulted" => if v.get("validator") is .Some(x) { validator_info(x, depth + 1) } else { unknown },
+        "number" | "float64" => info("number", false),
+        "boolean" => info("boolean", false),
+        "string" | "image" => info("string", false),
+        "id" => info("id", false),
+        "int64" => info("int64", false),
+        "bytes" => info("bytes", false),
+        "null" => info("null", true),
+        "any" => info("any", true),
+        "object" | "array" | "record" => info("complex", false),
+        "literal" => if v.get("value") is .Some(x) { literal_info(x) } else { unknown },
+        "union" => {
+            let .Some(.Arr(branches)) = v.get("validators") else { return unknown }
+            if branches.len() == 0 || branches.len() > 64 { return unknown }
+            let out = validator_info(branches[0], depth + 1)
+            for i in 1..branches.len() {
+                let next = validator_info(branches[i], depth + 1)
+                if next.kind != out.kind { out.kind = "union" }
+                out.nullable = out.nullable || next.nullable
+            }
+            out
+        },
+        _ => unknown,
+    }
+}
+
+/// Checks a filter expression, so that SQL's `NULL` rules never decide a result.
+priv fn expression_info(fields: Json, e: Json, depth: u64, mut nodes: u64) -> Info fails { Invalid } {
+    nodes += 1
+    if depth > MAX_DEPTH || nodes > MAX_ITEMS { return bad("invalid filter expression")? }
+    let op = e.text("op") ?? ""
+    if op == "field" {
+        let field = e.text("field") ?? ""
+        if field == "_id" { return info("id", false) }
+        if field == "_creationTime" { return info("number", false) }
+        let out = validator_info(field_validator(fields, field) ?? bad("invalid field")?, 0)
+        if out.kind == "unknown" { return bad("unsupported field expression")? }
+        return out
+    }
+    if op == "literal" {
+        let .Some(v) = e.get("value") else { return bad("invalid filter expression")? }
+        if !wire_ok(v) { return bad("invalid filter expression")? }
+        return literal_info(v)
+    }
+    let .Some(.Arr(args)) = e.get("args") else { return bad("invalid filter expression")? }
+    let kinds: Vec<Info> = []
+    for a in args { kinds.push(expression_info(fields, a, depth + 1, mut nodes)?) }
+    let (want, result, message): (str, str, str) = match op {
+        "eq" | "neq" | "lt" | "lte" | "gt" | "gte" => {
+            if kinds.len() != 2 { return bad("invalid filter expression")? }
+            if !comparable(kinds[0].kind, kinds[1].kind, op != "eq" && op != "neq") { return bad("incompatible comparison operands")? }
+            return info("boolean", false)
+        },
+        "and" | "or" | "not" => {
+            if (op == "not" && kinds.len() != 1) || (op != "not" && kinds.len() < 2) { return bad("invalid filter expression")? }
+            ("boolean", "boolean", "non-null boolean expression required")
+        },
+        "neg" | "add" | "sub" | "mul" | "div" | "mod" => {
+            if kinds.len() != (if op == "neg" { 1u64 } else { 2u64 }) { return bad("invalid filter expression")? }
+            ("number", "number", "non-null numeric expression required")
+        },
+        _ => bad("invalid filter expression")?,
+    }
+    for k in kinds { if k.kind != want || k.nullable { return bad(message)? } }
+    if op == "div" || op == "mod" {
+        if args[1].text("op") != .Some("literal") { return bad("division requires a nonzero literal divisor")? }
+        if (args[1].num("value") ?? 0.0) == 0.0 { return bad("division by zero")? }
+    }
+    info(result, false)
+}
+
+priv fn comparable(a: str, b: str, ranged: bool) -> bool {
+    if a == "unknown" || b == "unknown" { return false }
+    if ranged {
+        for k in [a.clone(), b.clone()] {
+            if k == "any" || k == "complex" || k == "boolean" || k == "null" || k == "union" { return false }
+        }
+    } else if a == "any" || b == "any" || a == "union" || b == "union" { return true }
+    a == b || (a == "id" && b == "string") || (a == "string" && b == "id")
+}
+
+/// SQL text under construction, with its parameters.
+priv struct Compiler {
+    params: Vec<sql.Val> = []
+    /// The fields that have a key column.
+    live: Vec<str>
+    pg: bool
+}
+
+priv fn Compiler.bind(mut c: Compiler, move v: sql.Val) -> str {
+    c.params.push(move v)
+    "?${c.params.len()}"
+}
+
+/// The sort key of a field: its column when an index has one, and the stored JSON otherwise.
+priv fn Compiler.key(c: Compiler, field: str) -> str {
+    if c.live.contains(field) { key_column(field) } else { json_text(c.pg, "ord", [field.clone()]) }
+}
+
+priv fn id_key_sql(pg: bool, table: str) -> str { "(('${id_order_key(table, "")}' || ${id_hex(pg)})${if pg { " COLLATE \"C\"" } else { "" }})" }
+
+/// Whether an expression is a number, if it isn't a boolean. Fields and literals don't say.
+priv fn computed_kind(e: Json) -> str {
+    match e.text("op") ?? "" { "field" | "literal" => "", "neg" | "add" | "sub" | "mul" | "div" | "mod" => "number", _ => "boolean" }
+}
+
+priv fn sql_operator(op: str) -> str {
+    match op {
+        "eq" => "=", "neq" => "!=", "lt" => "<", "lte" => "<=", "gt" => ">", "gte" => ">=",
+        "add" => "+", "sub" => "-", "mul" => "*", "div" => "/", "and" => "AND", _ => "OR",
+    }
+}
+
+priv fn reversed(op: str) -> str {
+    match op { "lt" => "gt", "lte" => "gte", "gt" => "lt", "gte" => "lte", _ => op.clone() }
+}
+
+/// SQL for an expression that has to be a `number` or a `boolean`. A field or literal that is something else
+/// becomes `NULL`, which no comparison takes for a value.
+priv fn Scope.compile(s: Scope, mut c: Compiler, table: str, e: Json, want: str) -> str fails { Invalid } {
+    let op = e.text("op") ?? ""
+    match op {
+        "field" => {
+            let field = e.text("field") ?? ""
+            if field == "_creationTime" && want == "number" { return created_ms(c.pg) }
+            return if want == "number" { json_number(c.pg, "data", field.split(".")) } else { json_bool(c.pg, "data", field.split(".")) }
+        },
+        "literal" => {
+            if want == "number" { if e.num("value") is .Some(n) { return c.bind(sql.Val.Real(n)) } }
+            else if e.get("value") is .Some(.Bool(b)) { return if b { "(1 = 1)" } else { "(1 = 0)" } }
+            return if c.pg { "NULL::${if want == "number" { "double precision" } else { "boolean" }}" } else { "NULL" }
+        },
+        _ => {},
+    }
+    let .Some(.Arr(args)) = e.get("args") else { return bad("invalid filter expression")? }
+    match op {
+        "eq" | "neq" | "lt" | "lte" | "gt" | "gte" => {
+            if s.compare(mut c, table, op, args[0], args[1])? is .Some(text) { return text }
+            let kind = computed_kind(args[0])
+            if kind == "" { kind = computed_kind(args[1]) }
+            else if computed_kind(args[1]) != "" && computed_kind(args[1]) != kind { return if op == "neq" { "(1 = 1)" } else { "(1 = 0)" } }
+            let (a, b) = (s.compile(mut c, table, args[0], kind)?, s.compile(mut c, table, args[1], kind)?)
+            return match op {
+                "eq" => if c.pg { "($a IS NOT DISTINCT FROM $b)" } else { "($a IS $b)" },
+                "neq" => if c.pg { "($a IS DISTINCT FROM $b)" } else { "($a IS NOT $b)" },
+                _ => "COALESCE($a ${sql_operator(op)} $b, ${if c.pg { "FALSE" } else { "0" }})",
+            }
+        },
+        "not" => { return "(NOT (${s.compile(mut c, table, args[0], "boolean")?}))" },
+        "neg" => { return "(-(${s.compile(mut c, table, args[0], "number")?}))" },
+        _ => {},
+    }
+    let parts: Vec<str> = []
+    for a in args { parts.push("(${s.compile(mut c, table, a, computed_kind(e))?})") }
+    if op == "mod" { return remainder(c.pg, parts[0], parts[1]) }
+    "(${std.text.join(parts, " ${sql_operator(op)} ")})"
+}
+
+/// A comparison of fields and literals through their sort keys, or `None` when a side is computed.
+priv fn Scope.compare(s: Scope, mut c: Compiler, table: str, op: str, a: Json, b: Json) -> Option<str> fails { Invalid } {
+    let left = a.text("op") ?? ""
+    let right = b.text("op") ?? ""
+    let fields = table_fields(s.table(table)?)
+    if left == "literal" && right == "literal" {
+        let .Some(x) = a.get("value") else { return .None }
+        let .Some(y) = b.get("value") else { return .None }
+        let same = x.canonical() == y.canonical()
+        let holds: bool = if op == "eq" { same } else if op == "neq" { !same } else {
+            let order = (generic_key(x) catch { Invalid { .. } => bad("invalid comparison literal")? }).cmp(generic_key(y) catch { Invalid { .. } => bad("invalid comparison literal")? })
+            match op { "lt" => order is .Less, "lte" => !(order is .Greater), "gt" => order is .Greater, _ => !(order is .Less) }
+        }
+        return .Some(if holds { "(1 = 1)" } else { "(1 = 0)" })
+    }
+    if left == "literal" && right == "field" { return s.compare(mut c, table, reversed(op), b, a)? }
+    if left != "field" { return .None }
+    let f = a.text("field") ?? ""
+    let sign = sql_operator(op)
+    if right == "literal" {
+        let .Some(v) = b.get("value") else { return .None }
+        if f == "_id" {
+            let p = (if v is .Str(id) { s.keys.open_id(s.space, id) } else { Option<OpaqueId>.None }) ?? bad("invalid id comparison")?
+            if p.table != table { return bad("invalid id comparison")? }
+            // Equality on the id itself can use the primary key.
+            if op == "eq" || op == "neq" { return .Some("(id $sign ${c.bind(sql.text(p.raw))})") }
+            return .Some("(${id_key_sql(c.pg, table)} $sign ${c.bind(sql.text(id_order_key(table, p.raw)))})")
+        }
+        if f == "_creationTime" {
+            let .Num(n) = v else { return bad("invalid creation time comparison")? }
+            return .Some("(${created_ms(c.pg)} $sign ${c.bind(sql.Val.Real(n))})")
+        }
+        let validator = field_validator(fields, f) ?? bad("invalid field")?
+        let key: str = ""
+        provide { ScopeIds(s) } { key = order_key(validator, v) catch { Invalid { .. } => bad("invalid index value")? } }
+        return .Some("(${c.key(f)} $sign ${c.bind(sql.text(key))})")
+    }
+    if right != "field" { return .None }
+    let g = b.text("field") ?? ""
+    if f == g && (f == "_id" || f == "_creationTime") {
+        return .Some(if op == "eq" || op == "lte" || op == "gte" { "(1 = 1)" } else { "(1 = 0)" })
+    }
+    if f == "_creationTime" || g == "_creationTime" { return bad("incompatible system field comparison")? }
+    if f == "_id" || g == "_id" {
+        let other: str = if f == "_id" { g.clone() } else { f.clone() }
+        let targets: Set<str> = Set.new()
+        direct_id_targets(field_validator(fields, other) ?? bad("invalid field")?, mut targets, 0)
+        if !targets.contains(table) { return bad("incompatible system field comparison")? }
+        return .Some(if f == "_id" { "(${id_key_sql(c.pg, table)} $sign ${c.key(g)})" } else { "(${c.key(f)} $sign ${id_key_sql(c.pg, table)})" })
+    }
+    // Equality compares values, whatever validators they were stored under.
+    if op == "eq" || op == "neq" { return .Some("(${json_text(c.pg, "ord", ["$$eq:$f"])} $sign ${json_text(c.pg, "ord", ["$$eq:$g"])})") }
+    .Some("(${c.key(f)} $sign ${c.key(g)})")
+}
+
+/// The tables whose ids a field itself can hold.
+priv fn direct_id_targets(v: Json, mut out: Set<str>, depth: u64) {
+    if depth > MAX_DEPTH { return }
+    match v.text("type") ?? "" {
+        "id" => { if v.text("tableName") is .Some(t) { let _ = out.insert(t) } },
+        "optional" | "defaulted" => { if v.get("validator") is .Some(x) { direct_id_targets(x, mut out, depth + 1) } },
+        "union" => { if v.get("validators") is .Some(.Arr(list)) { for x in list { direct_id_targets(x, mut out, depth + 1) } } },
+        _ => {},
+    }
+}
+
+priv struct Position { keys: Vec<str>, id: str }
+
+/// Runs a query and returns its documents as JSON text: a list, or one page with its cursor.
+pub fn Scope.query(s: Scope, q: Json) -> str needs { sql.Db } fails { Invalid } {
+    let plan = s.plan(q)?
+    if q.get("page") is .Some(page) { return s.page(plan, page)? }
+    if q.num("take") is .Some(n) {
+        if !(n >= 1.0) || n > 1024.0 { return bad("invalid take limit")? }
+        let (docs, _, _) = s.rows(plan, n.to_u64(), n.to_u64(), .None) catch { Invalid { message } => fail Invalid { message: if message == "query failed" { message.clone() } else { "query result exceeds limit" } } }
+        return "[${std.text.join(docs, ",")}]"
+    }
+    let (docs, _, extra) = s.rows(plan, MAX_ITEMS + 1, MAX_ITEMS, .None) catch { Invalid { message } => fail Invalid { message: if message == "query failed" { message.clone() } else { "collect result exceeds limit" } } }
+    if extra { return bad("collect result exceeds limit")? }
+    "[${std.text.join(docs, ",")}]"
+}
+
+/// Up to `keep` documents, the position of the last, and whether more rows were read than kept.
+priv fn Scope.rows(s: Scope, plan: Plan, limit: u64, keep: u64, after: Option<Position>) -> (Vec<str>, Option<Position>, bool) needs { sql.Db } fails { Invalid } {
+    let name = physical_name(s.space, plan.table)
+    let c = Compiler { live: (live_fields(name) ?? bad("query failed")?) ?? bad("query failed")?, pg: on_postgres() }
+    let terms: Vec<str> = []
+    let fixed: u64 = 0
+    for b in plan.bounds {
+        if b.op == "eq" { fixed += 1 }
+        terms.push("${c.key(b.field)} ${sql_operator(b.op)} ${c.bind(sql.text(b.key))}")
+    }
+    if !(plan.filter is .Null) { terms.push(s.compile(mut c, plan.table, plan.filter, "boolean")?) }
+    let columns: Vec<str> = []
+    for f in plan.fields { columns.push(c.key(f)) }
+    let keys: str = if columns.len() == 0 { "'[]'" } else { "${if c.pg { "json_build_array" } else { "json_array" }}(${std.text.join(columns, ", ")})${if c.pg { "::text" } else { "" }}" }
+    columns.push("created")
+    columns.push("id")
+    if after is .Some(p) {
+        if p.keys.len() + 1 != columns.len() { return bad("invalid cursor")? }
+        // The leading fields that must equal a bound are the same for every row.
+        let names: Vec<str> = []
+        let marks: Vec<str> = []
+        for i in fixed..columns.len() {
+            names.push(columns[i].clone())
+            marks.push(c.bind(sql.text(if i < p.keys.len() { p.keys[i] } else { p.id })))
+        }
+        terms.push("(${std.text.join(names, ", ")}) ${if plan.desc { "<" } else { ">" }} (${std.text.join(marks, ", ")})")
+    }
+    let order: Vec<str> = []
+    for i in fixed..columns.len() { order.push("${columns[i]} ${if plan.desc { "DESC" } else { "ASC" }}") }
+    let filter: str = if terms.len() == 0 { "" } else { " WHERE ${std.text.join(terms, " AND ")}" }
+    let found = sql.query_as<Stored>("SELECT id, created, data, $keys AS keys FROM ${quote_name(name)}$filter ORDER BY ${std.text.join(order, ", ")} LIMIT $limit", c.params) ?? bad("query failed")?
+    let docs: Vec<str> = []
+    let used: u64 = 2
+    let last: Option<Position> = .None
+    for i in 0..std.num.min(found.len(), keep) {
+        let doc = s.document(plan.table, found[i])
+        used += doc.len() + (if i > 0 { 1u64 } else { 0u64 })
+        if used > s.max_bytes { return bad("query result exceeds limit")? }
+        docs.push(doc)
+        if i + 1 == std.num.min(found.len(), keep) {
+            let list: Vec<str> = []
+            if (Json.parse(found[i].keys) ?? Json.Null) is .Arr(items) { for x in items { if x is .Str(k) { list.push(k.clone()) } } }
+            list.push(found[i].created.clone())
+            last = .Some(Position { keys: list, id: found[i].id.clone() })
+        }
+    }
+    (docs, last, found.len() > keep)
+}
+
+// --- pages and cursors ---
+
+priv fn Scope.page(s: Scope, plan: Plan, page: Json) -> str needs { sql.Db } fails { Invalid } {
+    let size = page.num("size") ?? 0.0
+    if !(size >= 1.0) || size > 1024.0 { return bad("invalid page size")? }
+    let n = size.to_u64()
+    let hash = s.plan_hash(plan, n, s.args)
+    let after: Option<Position> = .None
+    if page.text("cursor") is .Some(token) {
+        let path: Option<Vec<str>> = .None
+        if page.get("path") is .Some(.Arr(items)) {
+            let list: Vec<str> = []
+            for x in items { if x is .Str(k) { list.push(k.clone()) } }
+            path = .Some(list)
+        } else { path = cursor_path(s.args, token) }
+        // The first page was asked for with `cursor` null or left out, and later pages with a token there.
+        let hashes: Vec<str> = [hash.clone()]
+        if path is .Some(p) {
+            for omit in [false, true] {
+                if redact_cursor(s.args, p, 0, token, omit) is .Some(args) { hashes.push(s.plan_hash(plan, n, args)) }
+            }
+        }
+        let (position, used) = s.open_cursor(token, hashes)?
+        after = .Some(position)
+        hash = used
+    }
+    let (docs, last, extra) = s.rows(plan, n + 1, n, after) catch { Invalid { message } => fail Invalid { message: if message == "query failed" { message.clone() } else { "query result exceeds limit" } } }
+    let next = ""
+    if extra { if last is .Some(p) { next = s.seal_cursor(hash, p) } }
+    "{\"page\":[${std.text.join(docs, ",")}],\"isDone\":${!extra},\"continueCursor\":\"$next\"}"
+}
+
+/// Up to `limit` documents of a query as JSON text, and the cursor of what follows, or empty. A page is shorter
+/// when its documents take more than about `max_bytes`, but has at least one if there is one.
+pub fn Scope.browse(s: Scope, q: Json, limit: u64, cursor: str, max_bytes: u64) -> (Vec<str>, str) needs { sql.Db } fails { Invalid } {
+    let plan = s.plan(q)?
+    let hash = s.plan_hash(plan, limit, s.args)
+    let at: Option<Position> = .None
+    if cursor != "" { at = .Some(s.open_cursor(cursor, [hash.clone()])?.0.clone()) }
+    let docs: Vec<str> = []
+    let used: u64 = 0
+    loop {
+        // A few at a time, by the size of those before, so that large documents aren't all read at once.
+        let n = std.num.min(limit - docs.len(), if docs.len() == 0 { 4 } else { std.num.clamp((max_bytes - used) / (used / docs.len() + 1), 1, 64) })
+        let (more, last, extra) = s.rows(plan, n + 1, n, at)?
+        for d in more { used += d.len(); docs.push(d.clone()) }
+        if !extra { return (docs, "") }
+        let .Some(p) = last else { return (docs, "") }
+        if docs.len() >= limit || used >= max_bytes { return (docs, s.seal_cursor(hash, p)) }
+        at = .Some(p)
+    }
+}
+
+/// What a cursor belongs to: the function, its arguments, and the exact query.
+priv fn Scope.plan_hash(s: Scope, plan: Plan, size: u64, args: Json) -> str {
+    let fields: Vec<Json> = []
+    for f in plan.fields { fields.push(Json.str(f)) }
+    let bounds: Vec<Json> = []
+    for b in plan.bounds { bounds.push(Json.object().with("field", Json.str(b.field)).with("op", Json.str(b.op)).with("key", Json.str(b.key))) }
+    let j = Json.object().with("deployment", Json.str(s.deployment)).with("namespace", Json.str(s.space)).with("function", Json.str(s.function))
+        .with("args", Json.str(args.canonical())).with("table", Json.str(plan.table)).with("index", Json.str(plan.index)).with("indexFields", .Arr(fields))
+        .with("bounds", .Arr(bounds)).with("desc", .Bool(plan.desc)).with("pageSize", Json.int(size.to_i64())).with("predicate", plan.filter.clone())
+    b64url(std.crypto.sha256(std.bytes.of_str(j.canonical())))
+}
+
+/// Where the arguments hold this cursor, if exactly one object there has it.
+priv fn cursor_path(args: Json, token: str) -> Option<Vec<str>> {
+    let found: Vec<Vec<str>> = []
+    find_cursors(args, token, [], mut found)
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+priv fn find_cursors(j: Json, token: str, path: Vec<str>, mut found: Vec<Vec<str>>) {
+    if path.len() > MAX_DEPTH || found.len() > 1 { return }
+    match j {
+        .Obj(members) => {
+            if j.text("cursor") == .Some(token.clone()) { found.push(path.clone()) }
+            for m in members {
+                if m.key == "cursor" { continue }
+                let next = path.clone()
+                next.push(m.key.clone())
+                find_cursors(m.value, token, next, mut found)
+            }
+        },
+        .Arr(items) => {
+            for i in 0..items.len() {
+                let next = path.clone()
+                next.push("$i")
+                find_cursors(items[i], token, next, mut found)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// The arguments with the cursor at `path` set to null or left out, or `None` when it isn't there.
+priv fn redact_cursor(j: Json, path: Vec<str>, at: u64, token: str, omit: bool) -> Option<Json> {
+    if at == path.len() {
+        if j.text("cursor") != .Some(token.clone()) { return .None }
+        let .Obj(members) = j else { return .None }
+        let out = Json.object()
+        for m in members { if m.key != "cursor" { out.set(m.key, m.value.clone()) } }
+        if !omit { out.set("cursor", Json.Null) }
+        return .Some(out)
+    }
+    match j {
+        .Obj(_) => {
+            let .Some(child) = j.get(path[at]) else { return .None }
+            let next = redact_cursor(child, path, at + 1, token, omit) ?? return .None
+            .Some(j.clone().with(path[at], next))
+        },
+        .Arr(items) => {
+            let i = std.num.parse_u64(path[at]) ?? return .None
+            if i >= items.len() { return .None }
+            let next = redact_cursor(items[i], path, at + 1, token, omit) ?? return .None
+            let out = items.clone()
+            out[i] = next
+            .Some(.Arr(out))
+        },
+        _ => .None,
+    }
+}
+
+priv fn cursor_text(key: u64, hash: str, p: Position, mac: str) -> str {
+    let keys: Vec<Json> = []
+    for k in p.keys { keys.push(Json.str(k)) }
+    Json.object().with("v", Json.int(1)).with("k", Json.int(key.to_i64())).with("h", Json.str(hash)).with("t", .Arr(keys)).with("i", Json.str(p.id)).with("m", Json.str(mac)).encode()
+}
+
+priv fn cursor_mac(secret: Vec<u8>, key: u64, hash: str, p: Position) -> Vec<u8> {
+    tagged_mac(secret, "pbvex:cursor:v1:", std.bytes.of_str(cursor_text(key, hash, p, "")))
+}
+
+priv fn Scope.seal_cursor(s: Scope, hash: str, p: Position) -> str {
+    let mac = b64url(cursor_mac(s.keys.cursor, s.keys.cursor_key, hash, p))
+    b64url(std.bytes.of_str(cursor_text(s.keys.cursor_key, hash, p, mac)))
+}
+
+priv fn Scope.open_cursor(s: Scope, token: str, hashes: Vec<str>) -> (Position, str) fails { Invalid } {
+    if token.len() > 21846 { return bad("invalid cursor")? }
+    let bytes = b64url_decode(token) ?? bad("invalid cursor")?
+    let j = Json.parse_bytes(bytes) catch { Invalid { .. } => bad("invalid cursor")? }
+    let hash = j.text("h") ?? ""
+    let mac = j.text("m") ?? ""
+    let p = Position { keys: [], id: j.text("i") ?? "" }
+    if j.get("t") is .Some(.Arr(items)) {
+        for x in items {
+            let .Str(k) = x else { return bad("invalid cursor")? }
+            if k.len() == 0 || k.len() > 4096 { return bad("invalid cursor")? }
+            p.keys.push(k.clone())
+        }
+    }
+    let number = j.num("k") ?? 0.0
+    if !(number >= 1.0) || number > 1000000000.0 || p.id.len() != 15 || p.keys.len() > 64 || !hashes.contains(hash) { return bad("invalid cursor")? }
+    let key = number.to_u64()
+    // Rebuilding the text refuses extra fields and other spellings.
+    if std.bytes.of_str(cursor_text(key, hash, p, mac)) != bytes { return bad("invalid cursor")? }
+    let secret: Vec<u8> = if key == s.keys.cursor_key { s.keys.cursor.clone() } else if key + 1 == s.keys.cursor_key && s.keys.cursor_previous.len() >= 32 { s.keys.cursor_previous.clone() } else { return bad("invalid cursor")? }
+    let given = b64url_decode(mac) ?? bad("invalid cursor")?
+    if !std.crypto.ct_eq(given, cursor_mac(secret, key, hash, p)) { return bad("invalid cursor")? }
+    (p, hash)
+}

@@ -1,0 +1,72 @@
+namespace pbvex
+
+priv fn receive(link: str, kind: str, name: str, data: [u8]) -> str needs { Workshop, sql.Db, Blobs, Site, Signals, std.sys.Random } {
+    let token = link[link.len() - 64..link.len()].clone()
+    let f = receive_upload(token, kind, name, data) catch { FileError { code, .. } => { return code.clone() } }
+    f.id.clone()
+}
+
+priv fn query_of(link: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let at = link.find("?") ?? return out
+    let query = link[at + 1..link.len()].clone()
+    for part in query.split("&") {
+        let eq = part.find("=") ?? continue
+        let value = part[eq + 1..part.len()].clone()
+        out.push((part[0..eq].clone(), value.replace("%3A", ":")))
+    }
+    out
+}
+
+priv fn check(id: str, link: str, caller: str) -> str needs { sql.Db, Site, std.sys.Clock } {
+    check_link(id, query_of(link), caller) catch { FileError { message, .. } => { return message.clone() } }
+}
+
+test "files are uploaded once, linked and deleted" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs } { provide { sql.sqlite.Memory, SiteWith(Settings { app_url: "https://a.example/", allowed_types: ["text/*"], max_files: 2 }), NoSignals, LocalBlobs("/blobs"), NoLogs, NoEngines } {
+        create_file_tables()?
+        rotate_url_keys()?
+        let link = upload_url("me", Json.Null)?
+        assert link.starts_with("https://a.example/api/pbvex/storage/upload/")
+        // A refused upload gives the token back.
+        assert receive(link, "image/png", "x", [1]) == "invalid_content"
+        assert receive(link, "text/plain", "../x", [1]) == "bad_request"
+        assert receive(link, "text/plain", "x", []) == "bad_request"
+        let id = receive(link, "text/plain; charset=utf-8", "note.TXT", ['h', 'i'])
+        assert storage_id_ok(id)
+        assert receive(link, "text/plain", "x", [1]) == "upload_consumed"
+        let f = find_file(id)? ?? return
+        assert f.describe().text("extension") == .Some("txt")
+        assert Blobs.read("$id/blob", 0, 2)? == ['h', 'i']
+        let mine = file_url(id, "identity", "pocketbase:c:me")? ?? return
+        assert check(id, mine, "pocketbase:c:me").starts_with("private, max-age=")
+        assert check(id, mine, "") == "signed url does not match caller"
+        assert check(id, mine.replace("nonce=", "nonce=0"), "pocketbase:c:me") == "signed url invalid"
+        let open = file_url(id, "capability", "pocketbase:c:me")? ?? return
+        assert check(id, open, "").starts_with("public, max-age=")
+        // Bytes that aren't what the sender says are judged by what they are.
+        assert receive(upload_url("", Json.Null)?, "text/plain", "b", [1]) == "invalid_content"
+        assert receive(upload_url("", Json.Null)?, "text/plain", "b", ['b']).starts_with("pbv_")
+        assert receive(upload_url("", Json.Null)?, "text/plain", "c", ['c']) == "storage_full"
+        delete_file(id)?
+        assert find_file(id)? is .None
+        let _ = clean_files(true)?
+        assert Blobs.files()?.len() == 1
+    } }
+    }
+}
+
+test "images are checked and resized" {
+    let pixels: Vec<u8> = []
+    for y in 0..20 { for x in 0..40 { pixels.push((x * 6).to_u8()); pixels.push((y * 12).to_u8()); pixels.push(9); pixels.push(255) } }
+    let png = image.png_encode(image.Image { w: 40, h: 20, pixels })?
+    let (kind, details) = inspect_image(png, Json.parse(r###"{"kind":"image","thumbs":["10x10","0x5","10x10f"],"mimeTypes":["image/png"]}"###)?)?
+    assert kind == "image/png"
+    assert details.num("width") == .Some(40.0)
+    for (size, w, h) in [("10x10", 10u32, 10u32), ("0x5", 10u32, 5u32), ("10x10f", 10u32, 5u32), ("8x16t", 8u32, 16u32)] {
+        let small = image.decode(make_thumb(png, size)?, image.Caps {})?
+        assert small.w == w
+        assert small.h == h
+    }
+}

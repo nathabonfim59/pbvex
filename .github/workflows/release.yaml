@@ -1,4 +1,4 @@
-name: Publish Backend Binaries
+name: Publish Server Binaries
 
 on:
   push:
@@ -6,13 +6,27 @@ on:
       - 'v*.*.*'
 
 concurrency:
-  group: backend-release-${{ github.ref }}
+  group: server-release-${{ github.ref }}
   cancel-in-progress: false
 
 permissions: {}
 
 jobs:
+  # Nothing is published unless the repository is public and its variable PUBLISH_CHANNEL allows the tag:
+  # "next" for prereleases such as v2.1.0-rc.1, "latest" for every version. See docs/releasing.md.
+  not-enabled:
+    if: ${{ !(!github.event.repository.private && (vars.PUBLISH_CHANNEL == 'latest' || (vars.PUBLISH_CHANNEL == 'next' && contains(github.ref_name, '-')))) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Explain
+        env:
+          CHANNEL: ${{ vars.PUBLISH_CHANNEL }}
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          echo "::warning::Nothing was published for $GITHUB_REF_NAME: PUBLISH_CHANNEL is '$CHANNEL', repository private: $PRIVATE. See docs/releasing.md."
+
   validate:
+    if: ${{ !github.event.repository.private && (vars.PUBLISH_CHANNEL == 'latest' || (vars.PUBLISH_CHANNEL == 'next' && contains(github.ref_name, '-'))) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -23,50 +37,39 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: backend/go.mod
-
       - name: Set up Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24.17.0
           package-manager-cache: false
 
-      - name: Set up pnpm
-        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build PBVex CLI
-        run: pnpm --filter pbvex... build
-
-      - name: Validate release tag
-        run: ./scripts/validate-tag.sh
-
-      - name: Test backend
-        working-directory: backend
+      - name: Validate tag, versions and changelog
         run: |
-          test -z "$(gofmt -l .)"
-          go vet ./...
-          go test -count=1 ./...
-          CGO_ENABLED=1 go test -race -count=1 ./...
+          ./scripts/validate-tag.sh
+          node ./scripts/validate-npm-release.mjs "${GITHUB_REF_NAME#v}"
+          node ./scripts/changelog-section.mjs "${GITHUB_REF_NAME#v}"
 
-      - name: Install GoReleaser
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          distribution: goreleaser
-          version: v2.17.0
-          install-only: true
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
 
-      - name: Validate release archives
-        run: ./scripts/release-validate.sh
+      - name: Test server
+        working-directory: server
+        run: |
+          blood check
+          blood test src
+
+  binaries:
+    needs: validate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/server-binaries.yaml
+    with:
+      all-platforms: true
 
   publish:
-    needs: validate
-    runs-on: ubuntu-latest
+    if: ${{ !github.event.repository.private && (vars.PUBLISH_CHANNEL == 'latest' || (vars.PUBLISH_CHANNEL == 'next' && contains(github.ref_name, '-'))) }}
+    needs: binaries
+    runs-on: ubuntu-24.04
     environment: github-release
     permissions:
       attestations: write
@@ -80,24 +83,32 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: backend/go.mod
-
       - name: Validate release tag
         run: ./scripts/validate-tag.sh
 
-      - name: Publish GitHub release
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          distribution: goreleaser
-          version: v2.17.0
-          args: release --clean
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Download binaries
+        uses: ./.github/actions/download-server-binaries
+
+      # Refuses servers that let strangers in, whatever version they claim to be.
+      - name: Test who may administer the server
+        run: node conformance/live/admin.mjs "$PWD/bin/linux-x64/pbvex"
+
+      - name: Pack release archives
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          ./scripts/release-archives.sh "$version"
+          node ./scripts/changelog-section.mjs "$version" > dist/notes.md
 
       - name: Attest release archives
         uses: actions/attest@f6bf1532d7d6793fce74eac584813a8eee607999 # v4
         with:
-          subject-checksums: dist/checksums.txt
+          subject-checksums: dist/release/checksums.txt
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$GITHUB_REF_NAME" dist/release/* --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes-file dist/notes.md "${flags[@]}"

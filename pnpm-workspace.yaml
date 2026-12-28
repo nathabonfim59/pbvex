@@ -1,2 +1,5 @@
 packages:
   - 'packages/*'
+# No dependency needs its install script. esbuild's only makes its command start faster.
+allowBuilds:
+  esbuild: false

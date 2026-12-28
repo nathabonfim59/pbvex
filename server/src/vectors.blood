@@ -1,0 +1,58 @@
+/// Replays the vectors that `conformance/vectors.sh` writes and reports every difference.
+namespace pbvex.vectors
+
+priv layer TestIds(keys: pbvex.KeyRing): pbvex.IdCheck {
+    fn valid(id: str, table: str) -> bool {
+        if keys.open_id(pbvex.ROOT_NAMESPACE, id) is .Some(p) { p.table == table } else { false }
+    }
+}
+
+priv fn show_opt(x: Option<str>) -> str { if x is .Some(s) { s.clone() } else { "(refused)" } }
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, pbvex.Invalid } {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text(std.os.args()[0])?
+        let keys = pbvex.KeyRing { legacy_space: "", cursor_key: 0, cursor: [], cursor_previous: [], id_key: 1, id: std.bytes.of_str("0123456789abcdef0123456789abcdef"), id_legacy: [] }
+        let total: u64 = 0
+        let bad: u64 = 0
+        provide { TestIds(keys) } {
+            for line in text.lines() {
+                if line.len() == 0 { continue }
+                total += 1
+                let c = pbvex.Json.parse(line)?
+                let .Some(v) = c.get("validator") else { continue }
+                let .Some(x) = c.get("value") else { continue }
+                let fields = pbvex.Json.object().with("f", v.to_owned()).with("g", pbvex.Json.parse("{\"type\":\"optional\",\"validator\":{\"type\":\"string\"}}")?)
+                let doc = pbvex.Json.object().with("f", x.to_owned())
+                let normalized: Option<str> = if (try pbvex.normalize_value(v, x)) is .Ok(j) { .Some(j.canonical()) } else { .None }
+                let order: Option<str> = if (try pbvex.order_key(v, x)) is .Ok(k) { .Some(k) } else { .None }
+                let generic: Option<str> = if (try pbvex.generic_key(x)) is .Ok(k) { .Some(k) } else { .None }
+                let document: Option<str> = .None
+                let projection: Option<str> = .None
+                if (try pbvex.normalize_document(fields, doc)) is .Ok(d) {
+                    document = .Some(d.canonical())
+                    if (try pbvex.order_data(fields, d)) is .Ok(p) { projection = .Some(p.canonical()) }
+                }
+                let got: Vec<(str, str, str)> = [
+                    ("canonical", x.canonical(), show_opt(c.text("canonical"))),
+                    ("normalized", show_opt(normalized), show_opt(c.text("normalized"))),
+                    ("order", show_opt(order), show_opt(c.text("order"))),
+                    ("generic", show_opt(generic), show_opt(c.text("generic"))),
+                    ("document", show_opt(document), show_opt(c.text("document"))),
+                    ("projection", show_opt(projection), show_opt(c.text("projection"))),
+                    ("descriptor", "${pbvex.descriptor_ok(v)}", "${c.get("descriptor") is .Some(.Bool(true))}"),
+                    ("indexable", "${pbvex.indexable(v)}", "${c.get("indexable") is .Some(.Bool(true))}"),
+                    ("wire", "${pbvex.wire_ok(x)}", "${c.get("wire") is .Some(.Bool(true))}"),
+                    ("component", "${pbvex.component_value_ok(v, x)}", "${c.get("component") is .Some(.Bool(true))}"),
+                ]
+                for g in got {
+                    if g.1 == g.2 { continue }
+                    bad += 1
+                    if bad <= 12 { std.sys.Stdio.write_out("case $total ${g.0}\n  blood ${g.1}\n  go    ${g.2}\n  validator ${v.encode()}\n  value ${x.encode()}\n")? }
+                }
+            }
+        }
+        std.sys.Stdio.write_out("$total cases, $bad differences\n")?
+        if bad == 0 { 0 } else { 1 }
+    }
+}

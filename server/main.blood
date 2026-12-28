@@ -1,0 +1,306 @@
+namespace pbvex
+
+priv const VERSION: str = "2.0.0"
+
+priv const USAGE: str = """
+PBVex server
+
+Usage:
+  pbvex serve [--http 127.0.0.1:8090]      start the server
+  pbvex superuser create EMAIL PASSWORD    add an administrator
+  pbvex superuser update EMAIL PASSWORD    change the password of one
+  pbvex superuser upsert EMAIL PASSWORD    add one, or change the password
+  pbvex superuser delete EMAIL             remove one
+  pbvex superuser password-only            let administrators sign in without a second step again
+  pbvex export FILE                        write everything to a new file
+  pbvex restore FILE                       fill an empty database from such a file
+  pbvex import OLD_DIR --dir NEW_DIR       copy the data of a PocketBase version of PBVex
+
+Flags:
+  --dir DIR              where data is kept (default "./pb_data")
+  --publicDir DIR        pages to serve (default ./pb_public)
+  --indexFallback BOOL   serve index.html for unknown pages (default true)
+  --appUrl URL           the public address of this server
+  --queryTimeout SECONDS longest a function may run
+  --databaseUrl URL      a Postgres (postgres://) or Turso (libsql://) database to keep data in, instead
+                         of a file in DIR. Set PBVEX_DATABASE_URL instead when the address has a
+                         password, and PBVEX_DATABASE_TOKEN for Turso
+  --databaseConnections N  most connections to it (default 24)
+  --dev BOOL             log more (default false)
+  --admin-ui BOOL        serve the dashboard at /_/ (default false)
+  --trustedProxies LIST  addresses of proxies whose X-Forwarded-For is believed, such as 127.0.0.1,10.0.0.0/8
+A BOOL is true or false, as in --admin-ui true or --admin-ui=true. The flag alone means true.
+
+Storage: --storageAllowedTypes --storageMaxFileSize --storageTokenMaxSize --storageMaxFiles
+  --storageUploadTtl --storageUrlSignTtl --storagePublicCacheTtl --storageCleanupInterval
+  --storageBaseUrl --storageBasePath
+"""
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, std.os.Libc } {
+        try { command_line()? } catch {
+            Invalid { message } => { std.sys.Stdio.eprintln("Error: $message"); 1 },
+            std.sys.IoError { kind, path, .. } => { std.sys.Stdio.eprintln("Error: $kind $path"); 1 },
+            http.WorkerLimitExceeded { .. } => { std.sys.Stdio.eprintln("Error: this machine doesn't allow enough threads"); 1 },
+            sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.Internal => { std.sys.Stdio.eprintln("Error: the database can't be used"); 1 },
+            _ => { std.sys.Stdio.eprintln("Error: the server could not run"); 1 },
+        }
+    }
+}
+
+priv fn create_tables() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    create_system_tables()?
+    create_deployment_tables()?
+    create_file_tables()?
+    create_job_table()?
+    create_account_tables()?
+}
+
+/// Makes the tables and the signing keys that are missing. Servers that start together do it one by one.
+priv fn set_up() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Invalid } {
+    if !on_postgres() { return create_tables()? }
+    sql.tx_with(.Immediate) { mut t => provide { sql.InTx(t.id()) } {
+        alone_in_setup()?
+        create_tables()?
+        let _ = load_keys()?
+    } }?
+}
+
+priv fn command_line() -> u8 needs { http.Client.Host, std.os.Libc } fails { Invalid, std.sys.IoError, sql.Error, std.os.Errno, http.RouteConflict, http.WorkerLimitExceeded } {
+    let args = std.os.args()
+    if args.len() == 0 || args.contains("--help") || args.contains("-h") { std.sys.Stdio.write_out(USAGE)?; return 0 }
+    if args[0] == "--version" || args[0] == "version" { std.sys.Stdio.write_out("pbvex version $VERSION\n")?; return 0 }
+    // How the server starts its engines.
+    if args[0] == "engine" && args.len() == 1 { serve_engine(); return 0 }
+    // The server itself, which the process that watches over it starts.
+    let guarded = args[0] == "serve-guarded" && args.len() > 2
+    let guard: u64 = if guarded { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+    if guarded { args = args[2..args.len()].to_vec() }
+    let vars = process_vars()
+    let c = read_config(args, vars)?
+    // Functions can ask for any other variable by its name.
+    let _ = vars.remove("PBVEX_DATABASE_URL")
+    let _ = vars.remove("PBVEX_DATABASE_TOKEN")
+    c.guard = guard
+    c.web.about = describe_server(c, VERSION)
+    if c.command.len() == 0 { return bad("no command given; see pbvex --help")? }
+    if c.command[0] == "import" {
+        if c.command.len() != 2 { return bad("usage: pbvex import OLD_DIR --dir NEW_DIR")? }
+        std.sys.Stdio.write_out(import_data(c.command[1], c.dir)?)?
+        return 0
+    }
+    if c.command[0] == "serve" && c.command.len() == 1 && !guarded { return stand_guard(args)? }
+    std.sys.Fs.make_dir_all(c.dir)?
+    let turso: Option<TursoAddress> = .None
+    let remote: Option<Remote> = .None
+    if is_turso(c.database) { turso = .Some(read_turso(c.database, c.database_token)?) } else if c.database != "" { remote = .Some(find_remote(c.database, c.connections)?) }
+    let path = "${c.dir}/pbvex.db"
+    if c.database == "" {
+        if !std.sys.Fs.exists(path)? && std.sys.Fs.exists("${c.dir}/data.db")? { return bad("${c.dir} holds the data of a PocketBase version of PBVex. Copy it over with: pbvex import OLD_DIR --dir NEW_DIR")? }
+    } else { path = "${c.dir}/unused-${random_id()?}.db" }
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.pg.Open(pool_for(remote)?) } { provide { PostgresRules } {
+        if turso is .Some(a) { check_turso(a)? }
+        // With one connection a mutation waits for the queries before it, and these can take as long as they may.
+        let single = single_connection()
+        let wait_ms: u64 = if single && c.command[0] == "serve" { c.site.timeout_ms + 10000 } else { 10000 }
+        provide { sql.sqlite.Open(path, readers: if c.database == "" && !single { 8 } else { 0 }, busy_ms: wait_ms, trusted: true) } {
+            if c.database != "" { for end in ["", "-wal", "-shm"] { std.sys.Fs.remove("$path$end") ?? {} } }
+            provide { SqliteReaders(path, single, wait_ms) } { provide { MaybePostgres(!(remote is .None)) } { provide { MaybeTurso(turso) } {
+                run_command(c, vars, remote)?
+            } } }
+        }
+    } }
+}
+
+/// Runs a command that needs the database.
+priv fn run_command(c: Config, vars: Map<str, str>, remote: Option<Remote>) -> u8 needs { http.Client.Host, std.os.Libc, sql.Db } fails { Invalid, std.sys.IoError, sql.Error, std.os.Errno, http.RouteConflict, http.WorkerLimitExceeded } {
+    set_up()?
+    check_whole()?
+    match c.command[0].clone() {
+        "export" | "restore" => {
+            if c.command.len() != 2 { return bad("usage: pbvex ${c.command[0]} FILE")? }
+            std.sys.Stdio.write_out(move_data(c)?)?
+            0
+        },
+        "superuser" => superuser(c.command)?,
+        // The tables are always up to date.
+        "migrate" => 0,
+        "serve" => {
+            if c.command.len() > 1 { return bad("this server doesn't get certificates by itself. Run it behind a proxy, and pass --http and --appUrl")? }
+            let news: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+            run_server(c, vars, remote, news)?
+            0
+        },
+        other => bad("unknown command: $other")?,
+    }
+}
+
+priv fn move_data(c: Config) -> str needs { http.Client.Host, sql.Db } fails { Invalid, std.sys.IoError, sql.Error } {
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { provide { Files("${c.dir}/files", c.s3) } {
+        if c.command[0] == "restore" { return restore_data(c.command[1])? }
+        // Turso ends transactions after some seconds, so there the server has to be stopped meanwhile.
+        if is_turso(c.database) { return export_data(c.command[1])? }
+        let at: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        defer end_snapshot(at)
+        export_once(c.command[1], at)?
+    } }
+}
+
+priv fn export_once(path: str, at: std.sync.Atomic<u64>) -> str needs { sql.Db, Blobs, std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    provide { OneSnapshot(true, at) } { export_data(path)? }
+}
+
+priv fn superuser(command: Vec<str>) -> u8 needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Invalid, std.sys.IoError, sql.Error, std.os.Errno } {
+    let verb: str = if command.len() > 1 { command[1].clone() } else { "" }
+    if verb == "delete" && command.len() == 3 {
+        if !delete_admin(command[2])? { return bad("there is no administrator with this email")? }
+        std.sys.Stdio.write_out("Deleted superuser ${command[2]}\n")?
+        return 0
+    }
+    if verb == "password-only" && command.len() == 2 {
+        reset_admin_sign_in()?
+        std.sys.Stdio.write_out("Administrators can sign in with just a password\n")?
+        return 0
+    }
+    if command.len() != 4 || (verb != "create" && verb != "update" && verb != "upsert") { return bad("usage: pbvex superuser create|update|upsert EMAIL PASSWORD (or - to read the password)")? }
+    if verb == "update" && find_by_email("pbc_3142635823", command[2])? is .None { return bad("there is no administrator with this email")? }
+    // Other programs could see a password among the arguments.
+    let password = command[3].clone()
+    if password == "-" {
+        password = std.sys.Stdio.read_all_bytes(4096)?.to_str() ?? bad("the password must be text")?
+        password = password.trim().clone()
+    }
+    save_admin(command[2], password, verb == "create")?
+    std.sys.Stdio.write_out("Saved superuser ${command[2]}\n")?
+    0
+}
+
+/// Of the 40 background tasks, those that don't have another job answer requests.
+priv const ANSWERERS: u64 = 27
+priv const JOB_RUNNERS: u64 = 5
+priv const LIVE_RUNNERS: u64 = 6
+
+priv fn free_waiting(move c: std.sync.Channel<Waiting>) {
+    c.close()
+    std.sync.Channel.close_drain(move c) { move w => drop_waiting(move w) }
+}
+priv fn free_mail(move c: std.sync.Channel<Mail>) { std.sync.Channel.release(move c) }
+
+/// Whether other servers may use the same database, where waiting for it costs little.
+priv fn shares_database(remote: Option<Remote>) -> bool { if remote is .Some(r) { !r.single } else { false } }
+
+/// Runs the server until it is told to stop.
+priv fn run_server(c: Config, vars: Map<str, str>, remote: Option<Remote>, news: std.sync.Atomic<u64>) needs { http.Client.Host, std.os.Libc, sql.Db } fails { Invalid, std.sys.IoError, sql.Error, std.os.Errno, http.RouteConflict, http.WorkerLimitExceeded } {
+    if c.web.dev_token != "" && !c.local() { fail Invalid { message: "PBVEX_DEV_DEPLOY_TOKEN only works for a server on this machine: use --http 127.0.0.1:${c.port}" } }
+    let keys = load_keys()?
+    let files = "${c.dir}/files"
+    std.sys.Fs.make_dir_all(files)?
+    let asks: std.sync.Channel<Waiting> = std.sync.Channel.unbounded<Waiting>()
+    defer free_waiting(move asks)
+    let mail: std.sync.Channel<Mail> = std.sync.Channel.unbounded<Mail>()
+    defer free_mail(move mail)
+    let hosted = c.policy_socket != ""
+    let together = shares_database(remote)
+    let session = random_hex(16)?
+    // The bucket and the policy service may be on this machine or network. Functions of a hosted server may
+    // not reach either.
+    provide { http.Client.Reactor(outgoing(true)) } { provide { Files(files, c.s3) } {
+    provide { http.Client.Reactor(outgoing(!hosted)), MemoryJournal, CountedTries, PeerBook } {
+    provide {
+        SharedTries(together), SiteWith(c.site), StderrLogs(c.site.dev), InMemory, Running, MailQueue(mail), SocketPolicy(c.policy_socket, c.policy_timeout_ms)
+        http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 4096 })
+    } { provide { LiveStreams, LivePopups, SmtpMailer, Processes, PolicyVars(hosted, vars), PolicyGate(hosted, session), MeteredBlobs(hosted) } { provide { Bells(news), NotedGate } {
+        if hosted { greet_policy()? }
+        open_storage(std.num.min(c.clean_every_ms, LOOK_MS))?
+        rotate_url_keys()?
+        for n in c.notes { Logs.write("warn", n, Json.object()) }
+        for n in hold_names()? { Logs.write("warn", n, Json.object()) }
+        // Compiling now saves the first caller from waiting for it.
+        if active_id()? != "" { warm() }
+        let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 512, retry_after_secs: .Some(1) }, workers: ANSWERERS + 8, max_response_bytes: 1090519040 })?
+        defer pool.release()
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer close_signals(move signals)
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: c.addr, port: c.port, drain_ms: 1000, max_conns: 8192, config: http.Config { max_body: std.num.max(c.site.max_file_bytes, MAX_UPLOAD_BYTES / 3 * 4 + 16777216), idle_ms: 120000 } })?
+        defer handle.release()
+        Logs.write("info", "PBVex is listening", Json.object().with("port", Json.int(handle.port().to_i64())))
+        let ended = scope {
+            let others = fork { work(c, asks, mail, keys) }
+            let trade = fork { if remote is .Some(r) { if !r.single { trade_news(r, news) } } else if c.database != "" { trade_by_number(news) } }
+            let ended = provide { Desk(asks) } { scope {
+                let workers = fork { pool.run() }
+                let ended = provide { Pages, http.WorkerLane.FromPool(pool), http.Ticker.None, http.PipeLane.None } { provide { NotedNet } { try serve_http(move server, signals) } }
+                pool.close()
+                std.tasks.Task.join_ok(move workers)
+                ended
+            } }
+            Clockwork.stop()
+            Live.stop()
+            asks.close()
+            mail.close()
+            std.tasks.Task.join_ok(move others)
+            std.tasks.Task.join_ok(move trade)
+            ended
+        }
+        ended?
+    } } }
+    } } }
+}
+
+priv fn warm() needs { Backend, Loaded } {
+    match try active_deployment() {
+        .Ok(d) => std.sync.Shared.release(move d),
+        .Err(e) => Logs.write("error", "PBVex could not load the active deployment", Json.object().with("error", Json.str(e.message))),
+    }
+}
+
+/// Serves HTTP until a signal comes.
+priv fn serve_http(move server: http.BoundServer, signals: std.sys.SignalWatcher) needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    server.run_on_signals(signals) catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path: path.clone() }, _ => fail std.sys.IoError { kind: .Invalid, path: "storageBasePath" } }
+}
+
+/// Runs the background tasks side by side until the queues close. They share the database, which only a
+/// plain `fork` can do, and a `fork` can't be stored in a list or be recursive.
+priv fn work(c: Config, asks: std.sync.Channel<Waiting>, mail: std.sync.Channel<Mail>, keys: KeyRing) needs { Backend, Extra, Loaded, Live, Outbox, Popups, Clockwork, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let t1 = fork { eight(8, c, asks, mail, keys) }
+        let t2 = fork { eight(16, c, asks, mail, keys) }
+        let t3 = fork { eight(24, c, asks, mail, keys) }
+        let t4 = fork { eight(32, c, asks, mail, keys) }
+        eight(0, c, asks, mail, keys)
+        std.tasks.Task.join_ok(move t1)
+        std.tasks.Task.join_ok(move t2)
+        std.tasks.Task.join_ok(move t3)
+        std.tasks.Task.join_ok(move t4)
+    }
+}
+
+priv fn eight(from: u64, c: Config, asks: std.sync.Channel<Waiting>, mail: std.sync.Channel<Mail>, keys: KeyRing) needs { Backend, Extra, Loaded, Live, Outbox, Popups, Clockwork, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let t1 = fork { work_as(from + 1, c, asks, mail, keys) }
+        let t2 = fork { work_as(from + 2, c, asks, mail, keys) }
+        let t3 = fork { work_as(from + 3, c, asks, mail, keys) }
+        let t4 = fork { work_as(from + 4, c, asks, mail, keys) }
+        let t5 = fork { work_as(from + 5, c, asks, mail, keys) }
+        let t6 = fork { work_as(from + 6, c, asks, mail, keys) }
+        let t7 = fork { work_as(from + 7, c, asks, mail, keys) }
+        work_as(from + 0, c, asks, mail, keys)
+        std.tasks.Task.join_ok(move t1)
+        std.tasks.Task.join_ok(move t2)
+        std.tasks.Task.join_ok(move t3)
+        std.tasks.Task.join_ok(move t4)
+        std.tasks.Task.join_ok(move t5)
+        std.tasks.Task.join_ok(move t6)
+        std.tasks.Task.join_ok(move t7)
+    }
+}
+
+priv fn work_as(i: u64, c: Config, asks: std.sync.Channel<Waiting>, mail: std.sync.Channel<Mail>, keys: KeyRing) needs { Backend, Extra, Loaded, Live, Outbox, Popups, Clockwork, std.sys.Fs } {
+    if i == 0 { keep_house(c.clean_every_ms, c.guard) }
+    else if i == 1 { deliver_mail(mail) }
+    else if i < 2 + JOB_RUNNERS { run_jobs(keys) }
+    else if i < 2 + JOB_RUNNERS + LIVE_RUNNERS { run_subscriptions(keys) }
+    else { answer_all(asks, c.web, keys) }
+}
+
+priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { std.sys.SignalWatcher.close(move w) catch { _ => {} } }

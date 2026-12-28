@@ -1,0 +1,82 @@
+/// Cron schedules: five fields separated by spaces, or a macro such as `@daily`.
+namespace pbvex
+
+/// The moments a job is due. Bit `n` of a field is set when the value `n` matches.
+@derive(Copy, Eq, Show)
+pub struct Cron {
+    pub minutes: u64
+    pub hours: u64
+    pub days: u64
+    pub months: u64
+    pub weekdays: u64
+}
+
+pub fn Cron.parse(text: str) -> Option<Cron> {
+    let full: str = match text {
+        "@yearly" | "@annually" => "0 0 1 1 *",
+        "@monthly" => "0 0 1 * *",
+        "@weekly" => "0 0 * * 0",
+        "@daily" | "@midnight" => "0 0 * * *",
+        "@hourly" => "0 * * * *",
+        _ => text.clone(),
+    }
+    let f = full.split(" ")
+    if f.len() != 5 { return .None }
+    .Some(Cron {
+        minutes: cron_field(f[0], 0, 59) ?? return .None,
+        hours: cron_field(f[1], 0, 23) ?? return .None,
+        days: cron_field(f[2], 1, 31) ?? return .None,
+        months: cron_field(f[3], 1, 12) ?? return .None,
+        weekdays: cron_field(f[4], 0, 6) ?? return .None,
+    })
+}
+
+/// Whether the schedule is due in this minute of UTC. Sunday is weekday 0.
+pub fn Cron.due(c: Cron, minute: u64, hour: u64, day: u64, month: u64, weekday: u64) -> bool {
+    has_bit(c.minutes, minute) && has_bit(c.hours, hour) && has_bit(c.days, day) && has_bit(c.months, month) && has_bit(c.weekdays, weekday)
+}
+
+priv fn has_bit(bits: u64, n: u64) -> bool { n < 64 && ((bits >> n) & 1) == 1 }
+
+priv fn cron_number(text: str) -> Option<u64> {
+    let digits: str = if text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    if digits.len() == 0 { return .None }
+    for i in 0..digits.len() {
+        if digits.byte(i) < '0' || digits.byte(i) > '9' { return .None }
+    }
+    // Leading zeros are allowed, so only what follows them can be too long.
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        n = n * 10 + (digits.byte(i) - '0').to_u64()
+        if n > 1000 { return .None }
+    }
+    .Some(n)
+}
+
+priv fn cron_field(text: str, low: u64, high: u64) -> Option<u64> {
+    let bits: u64 = 0
+    for part in text.split(",") {
+        let halves = part.split("/")
+        if halves.len() > 2 { return .None }
+        let step: u64 = 1
+        if halves.len() == 2 {
+            step = cron_number(halves[1]) ?? return .None
+            if step < 1 || step > high { return .None }
+        }
+        let from = low
+        let to = high
+        if halves[0] != "*" {
+            let ends = halves[0].split("-")
+            if ends.len() > 2 || (ends.len() == 1 && step != 1) { return .None }
+            from = cron_number(ends[0]) ?? return .None
+            to = if ends.len() == 2 { cron_number(ends[1]) ?? return .None } else { from }
+            if from < low || to < from || to > high { return .None }
+        }
+        let n = from
+        while n <= to {
+            bits = bits | (1u64 << n)
+            n += step
+        }
+    }
+    .Some(bits)
+}

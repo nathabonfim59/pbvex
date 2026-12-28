@@ -1,0 +1,65 @@
+/// Where the bytes of stored files live.
+namespace pbvex
+
+pub shareable service Blobs {
+    fn put(key: str, data: [u8]) fails { Invalid }
+    fn size(key: str) -> Option<u64> fails { Invalid }
+    /// Up to `len` bytes from offset `at`.
+    fn read(key: str, at: u64, len: u64) -> Vec<u8> fails { Invalid }
+    /// Deletes every blob of a file, including its variants.
+    fn remove(file: str) fails { Invalid }
+    /// The ids of all files that have blobs.
+    fn files() -> Vec<str> fails { Invalid }
+    /// How many bytes all blobs of a file take.
+    fn used(file: str) -> u64 fails { Invalid }
+    /// Whether only this server can have put blobs here.
+    fn own() -> bool
+    /// What a server left here to say that it uses the place.
+    fn marker() -> Option<str> fails { Invalid }
+    fn mark(text: str) fails { Invalid }
+}
+
+priv fn bytes_under(dir: str) -> u64 needs { std.sys.Fs } fails { Invalid } {
+    let n: u64 = 0
+    if !(std.sys.Fs.exists(dir) ?? false) { return n }
+    for e in std.sys.Fs.list(dir) ?? bad("cannot list stored files")? {
+        let s = std.sys.Fs.stat("$dir/${e.name}") ?? bad("cannot read the stored file")?
+        n += if s.kind == .Dir { bytes_under("$dir/${e.name}")? } else { s.len }
+    }
+    n
+}
+
+/// Blobs under a directory: `<dir>/<file id>/blob` and `<dir>/<file id>/thumbs/<size>/blob`.
+pub layer LocalBlobs(dir: str): Blobs needs { std.sys.Fs } {
+    fn put(key: str, data: [u8]) fails { Invalid } {
+        let path = "$dir/$key"
+        let parent = std.path.parent(path) ?? bad("cannot store the file")?
+        std.sys.Fs.make_dir_all(parent) ?? bad("cannot store the file")?
+        std.sys.Fs.write_atomic(path, data) ?? fail Invalid { message: "cannot store the file" }
+    }
+    fn size(key: str) -> Option<u64> fails { Invalid } {
+        if !(std.sys.Fs.exists("$dir/$key") ?? false) { return .None }
+        let s = std.sys.Fs.stat("$dir/$key") ?? bad("cannot read the stored file")?
+        .Some(s.len)
+    }
+    fn read(key: str, at: u64, len: u64) -> Vec<u8> fails { Invalid } {
+        let fd = std.sys.Fs.open("$dir/$key", std.sys.OpenHow.Read) ?? fail Invalid { message: "cannot read the stored file" }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_exact_at(fd, at, len) ?? bad("cannot read the stored file")?
+    }
+    fn remove(file: str) fails { Invalid } {
+        if !storage_id_ok(file) { return bad("invalid storage id")? }
+        if std.sys.Fs.exists("$dir/$file") ?? true { std.sys.Fs.remove_tree("$dir/$file") ?? fail Invalid { message: "cannot delete the stored file" } }
+    }
+    fn files() -> Vec<str> fails { Invalid } {
+        let out: Vec<str> = []
+        if !(std.sys.Fs.exists(dir) ?? false) { return out }
+        for e in std.sys.Fs.list(dir) ?? bad("cannot list stored files")? { if storage_id_ok(e.name) { out.push(e.name.clone()) } }
+        out
+    }
+    fn used(file: str) -> u64 fails { Invalid } { bytes_under("$dir/$file")? }
+    // The directory is part of the data directory, and gets copied with it.
+    fn own() -> bool { true }
+    fn marker() -> Option<str> fails { Invalid } { .None }
+    fn mark(_text: str) fails { Invalid } {}
+}

@@ -1,0 +1,44 @@
+/// Replays the cases that `conformance/manifests.sh` writes and reports every difference.
+namespace pbvex.manifest_vectors
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, pbvex.Invalid } {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text(std.os.args()[0])?
+        let total: u64 = 0
+        let accepted: u64 = 0
+        let bad: u64 = 0
+        for line in text.lines() {
+            if line.len() == 0 { continue }
+            total += 1
+            let c = pbvex.Json.parse(line)?
+            let .Some(input) = c.get("input") else { continue }
+            let want: str = c.text("hash") ?? "refused"
+            let note = ""
+            let got: str = match try pbvex.Manifest.parse(input) {
+                .Ok(m) => {
+                    note = m.json.canonical()
+                    pbvex.json_hash(m.json)
+                },
+                .Err(e) => {
+                    note = e.message
+                    "refused"
+                },
+            }
+            if want != "refused" { accepted += 1 }
+            if got != want {
+                bad += 1
+                if bad <= 6 {
+                    std.sys.Stdio.write_out("case $total\n  blood $got: $note\n  go    $want: ${c.text("error") ?? ""}\n")?
+                    if c.get("manifest") is .Some(m) { std.sys.Stdio.write_out("  go manifest ${m.canonical()}\n")? }
+                }
+            }
+            let due: str = if pbvex.Cron.parse(c.text("cron") ?? "") is .Some(s) { "${s.minutes} ${s.hours} ${s.days} ${s.months} ${s.weekdays}" } else { "" }
+            if due != (c.text("due") ?? "") {
+                bad += 1
+                std.sys.Stdio.write_out("case $total cron ${c.text("cron") ?? ""}\n  blood $due\n  go    ${c.text("due") ?? ""}\n")?
+            }
+        }
+        std.sys.Stdio.write_out("$total cases, $accepted accepted, $bad differences\n")?
+        if bad == 0 { 0 } else { 1 }
+    }
+}

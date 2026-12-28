@@ -1,0 +1,51 @@
+name: Download server binaries
+description: Puts the servers that server-binaries.yaml built in this run into bin
+runs:
+  using: composite
+  steps:
+    - name: Download artifacts
+      if: ${{ !github.event.repository.private }}
+      uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+      with:
+        pattern: server-*
+        path: bin
+        merge-multiple: true
+
+    # A private repository shares a small quota for artifacts with the others of its owner, so there the binaries
+    # travel through the cache. Nothing is ever published from a private repository.
+    - name: Restore linux-x64
+      if: ${{ github.event.repository.private }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: bin
+        key: server-linux-x64-${{ github.run_id }}
+        enableCrossOsArchive: true
+
+    - name: Restore linux-arm64
+      if: ${{ github.event.repository.private }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: bin
+        key: server-linux-arm64-${{ github.run_id }}
+        enableCrossOsArchive: true
+
+    - name: Restore macOS
+      if: ${{ github.event.repository.private }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: bin
+        key: server-darwin-arm64-${{ github.run_id }}
+        enableCrossOsArchive: true
+
+    - name: Restore win32-x64
+      if: ${{ github.event.repository.private }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: bin
+        key: server-win32-x64-${{ github.run_id }}
+        enableCrossOsArchive: true
+
+    # Artifacts lose the permission to run.
+    - name: Make them executable
+      shell: bash
+      run: find bin -name pbvex -exec chmod +x {} +

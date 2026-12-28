@@ -1,67 +1,63 @@
 ---
 name: pbvex-operations
-description: Plan or execute safe PBVex deployment, testing, documentation verification, release, security, limit, backup, and single-binary operations. Use for CI/CD, production configuration, incident recovery, capacity boundaries, credentials, documentation maintenance, or release verification.
+description: Run a PBVex server that is already there. Covers deploying from CI, going back, backups, new versions of the server, moving from 0.7, choosing or changing the database, several servers, limits, logs, jobs and finding the cause of trouble.
 ---
 
-# PBVex operations
+# Running PBVex
 
-Application release automation should install the `pbvex` CLI with npm and
-keep its version aligned with the application's local dependency. The package
-has an exact dependency on `@pbvex/server`; `pbvex serve` and managed local
-`pbvex dev` select its bundled platform binary. The PBVex source monorepo
-itself continues to use pnpm workspaces for contributor checks.
+The app and the server are two things. `npx pbvex deploy` changes the app. A new version of the server is a new program and a restart. Ask before you do either on a real server.
 
-Separate application deployment from binary operation. The PBVex binary embeds PocketBase and needs no Node.js or checkout at runtime; run one process for one data directory. Do not turn it into a multi-node/shared-data-directory deployment or add a Node sidecar requirement.
+## Deploying
 
-The six published packages move in lockstep: `@pbvex/protocol`, `@pbvex/server`, `pbvex`, `@pbvex/client`, `@pbvex/react`, and `@pbvex/svelte`. Release validation must build/stage every server binary before ordered publication. Standalone GitHub archives remain the Node-free distribution.
-
-```bash
-TARGET=staging
-npx pbvex migrations plan -t "$TARGET"
-npx pbvex codegen -t "$TARGET"
-npx pbvex typecheck -t "$TARGET"
-npx pbvex build -t "$TARGET"
-PBVEX_STAGING_TOKEN='secret-from-your-manager' npx pbvex deploy -t "$TARGET"
-curl -f 'https://pbvex.internal.example/api/health'
+```sh
+npx pbvex typecheck
+npx pbvex build --check
+npx pbvex migrations plan --target production
+npx pbvex deploy --target production
 ```
 
-Keep targets in side-effect-free `pbvex/pbvex.config.ts`. Supply a short-lived PocketBase superuser deployment token through secret management, environment, or gitignored credentials—not source, browser code, a function bundle, or a client. Application record tokens are unrelated and cannot deploy.
+The last two need the token of an administrator, in `PBVEX_PRODUCTION_TOKEN` or `PBVEX_TOKEN`. Don't use `--token`: other users of the machine can see it. The token is valid for a day, so a CI job [gets a new one](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/self-hosting.md#upload-your-app) with a password from its secret store. `PBVEX_DEV_DEPLOY_TOKEN` is only for servers that listen on the same machine, such as in [tests](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/testing.md).
 
-Application environment bindings are component-only and resolve from the PBVex backend process, not from target metadata or deployment token variables. Provision required values independently for each target with the service manager, container platform, or secret manager. After rotation, restart the process so it receives the new environment and run a smoke function that never returns or logs secret material. See `docs/guides/environment-variables.md`.
+A deployment goes live completely or not at all. If it is refused, the one before stays active, and the answer names the field or function. `migrations plan` compares only schemas. It doesn't look at documents, so it can't promise that they fit.
 
-## Activation and recovery
+`npx pbvex rollback --target production` goes back to the deployment before and runs the `down` functions. The server keeps the last ten. It doesn't change the version of the server.
 
-Deployment activation validates and compiles the whole artifact before opening the database transaction. That transaction runs bundled `pbvex/migrations/*.ts` `up` handlers, applies schema/component work, records migration history, and changes the active deployment. Failure retains the prior release and documents. Application rollback runs required `down` handlers in reverse order before restoring the previous deployment; a failed down leaves the current release active. Keep `.pbvex/dist/artifact.json` as a release record, not a secret store. Test both migration directions against representative backup data plus a generated call, realtime subscription, scheduled job, and storage path.
+## Backups and versions
 
-`pbvex migrations plan` is a structural active-to-local comparison, not a data scan or row/byte estimate; use `--active-artifact path/to/artifact.json` for offline review. Activation enforces non-configurable hard ceilings of 10,000 processed documents and 64 MiB encoded work and returns structured warnings at 80% utilization. The current deploy CLI prints only the deployment ID, so API-level automation must inspect activation warnings explicitly. There is no force bypass or maintenance mode. Back up and reduce/re-stage work that cannot fit.
+- `pbvex export FILE` writes everything into one file while the server runs, and `pbvex restore` fills an empty place from it: [Backups](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/backups.md). Never copy `pbvex.db` alone from a running server. The file has everybody's data and the signing keys.
+- Before a new version of the server: make a backup, read `CHANGELOG.md`, then [replace the program](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/self-hosting.md#a-new-version-of-the-server).
+- From 0.7 and before, the data has to be [imported](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/upgrading.md#the-data) into a new directory. The new server doesn't open the old one.
 
-Keep PocketBase host migrations operationally separate. Create them with a concrete name such as `pbvex migrations pocketbase create add_users_auth`, review both `up` and `down`, run `pbvex typecheck`, back up, install the directory beside the process, and restart so PocketBase tracks/runs them before serving. The npm wrappers accept `--pocketbaseMigrationsDir`; the direct backend uses `--migrationsDir`. PBVex deployment rollback never reverses host migrations.
+## Which database
 
-Back up before binary upgrades/downgrades or schema-changing releases. Never copy live SQLite files: use PocketBase backup or stop the process. Capture the data directory, signing/settings state, and external object storage consistently; preserve the settings-encryption key separately in protected secret/recovery storage. Restore into an isolated directory with the matching binary and run call/realtime/job/storage smoke tests.
+SQLite needs nothing and is right for most apps. Postgres is for many writes or several servers, PGlite for development and tests, and Turso is an experiment. [Databases](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/databases.md) compares them and shows how to move. Give an address with a password in `PBVEX_DATABASE_URL`, not as an option.
 
-The npm CLI has no deployment-list, rollback, log, or job-administration subcommands. Use superuser-authenticated APIs deliberately: identify the active ID from `GET /api/pbvex/deployments`, retain activation/release records for context, and roll back with `POST /api/pbvex/deployments/{activeId}/rollback`; the server selects its recorded rollback target. Inspect jobs with `GET /api/pbvex/jobs` or `/{id}`, cancel with `POST /{id}/cancel`, and retry eligible idempotent work with `POST /{id}/retry`. Inspect/trigger recurring definitions through PocketBase crons.
+One data directory belongs to one server. Several servers need Postgres or, as an experiment, Turso, the same files, and a proxy that keeps each client on one server.
 
-For incidents, check service/process logs, `/api/health`, TLS/proxy and SSE buffering, structured error/request ID, active deployment, jobs, environment bindings, then database/object consistency. Roll back an application deployment only after confirming IDs and backup readiness; restore matching binary/data for binary or state corruption. Do not leave verbose development logging enabled in production.
+## When something is wrong
 
-## Boundaries, security, and validation
+1. `curl https://app.example.com/api/health`, and `systemctl status pbvex`.
+2. The log, `journalctl -u pbvex`. An error in the client has a `requestId`, which is in the log too.
+3. The [dashboard](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/dashboard.md), if it runs with `--admin-ui`: warnings, runs of functions, failed jobs, deployments. What somebody changes there is changed for real.
 
-Configure TLS/reverse proxy and PocketBase’s canonical application URL. Treat HTTP actions/webhooks as hostile input; verify signatures, authenticate/authorize, and avoid leaking secrets. Do not weaken validators, deployment checks, CORS controls, storage URL policy, or storage limits. Public storage URLs are bearer URLs: align CDN query/cache behavior and cache TTL with deletion expectations.
+| What people see | Look at |
+| --- | --- |
+| Calls work, but nothing updates by itself | the proxy holds back the stream |
+| `429` for everybody when signing in | `--trustedProxies` is missing |
+| Links in emails or to files lead to `localhost` | `--appUrl` |
+| Emails don't arrive | the `PBVEX_SMTP_…` variables, and the log |
+| A function of a component fails after a restart | a variable for its secret isn't set |
+| `deploy` is refused because of a field | a [migration](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/schema.md#changes-that-dont) is missing |
+| A function takes too long | an index is missing, or it reads too much: [Limits](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/limits.md) |
+| Several processes in `ps` | that is [how it works](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/self-hosting.md#the-processes) |
 
-Check documented runtime limits before capacity-dependent designs: bounded bundle/value/request sizes, single-node realtime/SSE constraints, scheduler concurrency/retries, storage TTL/size/type and image decode/variant limits, schema/index limits, and Goja (not Node) runtime restrictions. Back up database metadata and local/S3 objects together. Use `pbvex-storage` for storage-specific release and incident checks.
+Going back to a deployment helps against a bad app. Against a bad server or damaged data, use a backup and the program that fits it.
 
-Use proportional checks while iterating. Before a repository PR, follow the contributor gates:
+## Safety
 
-```bash
-pnpm lint && pnpm build && pnpm test && pnpm pack:smoke
-git diff --check
-(cd backend && test -z "$(gofmt -l .)" && go vet ./... && go test -count=1 ./... && CGO_ENABLED=1 go test -race -count=1 ./... && go build ./cmd/pbvex)
-pnpm docs:verify
-```
+- Keep `/etc/pbvex.env`, backups and the data directory readable only for those who need them.
+- Leave the dashboard off, or limit who reaches `/_/`.
+- Close [sign-up](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/sign-in.md#who-can-sign-in-and-how) if not everybody should have an account.
+- The server gets no certificates and listens on IPv4 only. Keep it on `127.0.0.1` behind a proxy.
 
-Never manually edit generated `pbvex/_generated/` or `docs/api-reference/`; run their owning generators. Consult `docs/self-hosting.md`, `docs/guides/deployment.md`, `docs/guides/limits.md`, and `docs/releasing.md` before changing operational behavior.
-
-Maintainer releases follow `docs/releasing.md`: run `./scripts/release-validate.sh` for disposable validation, then create a fresh GoReleaser snapshot before `node scripts/stage-server-binaries.mjs`, and run `VALIDATE_TAG_TEST=1 ./scripts/validate-tag.sh`. Use a signed immutable version tag and protected OIDC publication. Publish in dependency order, verify GitHub checksums/attestations and npm provenance, then run the versioned CLI in a clean consumer. A partial publication requires a new patch version—never move a tag or republish an immutable version.
-
-## Maintain repository documentation
-
-Update authored guides, examples/tutorials, and the owning package README whenever public behavior changes. Regenerate API pages with `pnpm docs:api`; do not patch generated Markdown. Run `pnpm docs:verify` to check source/API staleness, internal links, and the VitePress production build. Keep `docs/self-hosting.md` as the operator reference and `docs/guides/going-to-production.md` as the concrete production walkthrough.
+Releasing PBVex itself is in the [release guide](https://github.com/nathabonfim59/pbvex/blob/master/docs/releasing.md).

@@ -1,0 +1,352 @@
+/// Stored files: upload tokens, records, signed links and downloads.
+namespace pbvex
+
+/// A refusal that has its own status and code.
+pub struct FileError { pub code: str, pub message: str }
+
+priv fn no<T>(code: str, message: str) -> T fails { FileError } { fail FileError { code: code.clone(), message: message.clone() } }
+priv fn broke<T>() -> T fails { FileError } { fail FileError { code: "internal", message: "Internal server error." } }
+
+/// Why bytes could not be stored.
+pub fn unstored(e: Invalid) -> FileError {
+    if e.message == QUOTA_DENIED { FileError { code: "storage_full", message: "storage quota reached" } } else { FileError { code: "internal", message: e.message.clone() } }
+}
+
+pub fn FileError.status(e: FileError) -> u16 {
+    match e.code {
+        "bad_request" => 400,
+        "unauthorized" | "upload_expired" | "upload_consumed" => 401,
+        "forbidden" => 403,
+        "not_found" => 404,
+        "upload_pending" => 409,
+        "upload_too_large" => 413,
+        "invalid_content" => 415,
+        "storage_full" => 507,
+        _ => 500,
+    }
+}
+
+@derive(sql.Row)
+pub struct File {
+    pub id: str
+    pub sha256: str
+    pub size: i64
+    pub content_type: str
+    pub name: str
+    pub created_by: str
+    pub public_token: str
+    /// Image details as JSON, or empty.
+    pub metadata: str
+    pub created: str
+}
+
+priv const FILE_COLUMNS: str = "id, sha256, size, content_type, name, created_by, public_token, metadata, created"
+
+pub fn create_file_tables() needs { sql.Db } fails { sql.Error } {
+    create_table("CREATE TABLE IF NOT EXISTS pbvex_files (id TEXT PRIMARY KEY NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, content_type TEXT NOT NULL, name TEXT NOT NULL, created_by TEXT NOT NULL, public_token TEXT NOT NULL UNIQUE, metadata TEXT NOT NULL, created TEXT NOT NULL, deleting INTEGER NOT NULL DEFAULT 0)")?
+    create_table("CREATE TABLE IF NOT EXISTS pbvex_upload_tokens (hash TEXT PRIMARY KEY NOT NULL, file TEXT NOT NULL, expires INTEGER NOT NULL, created_by TEXT NOT NULL, max_size INTEGER NOT NULL, types TEXT NOT NULL, policy TEXT NOT NULL, claim TEXT NOT NULL DEFAULT '', claim_expires INTEGER NOT NULL DEFAULT 0, consumed INTEGER NOT NULL DEFAULT 0)")?
+    write_sql("CREATE INDEX IF NOT EXISTS pbvex_upload_tokens_file ON pbvex_upload_tokens (file)", [])?
+    write_sql("CREATE INDEX IF NOT EXISTS pbvex_files_deleting ON pbvex_files (id) WHERE deleting = 1", [])?
+    create_table("CREATE TABLE IF NOT EXISTS pbvex_url_keys (id TEXT PRIMARY KEY NOT NULL, secret TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL)")?
+}
+
+pub fn find_file(id: str) -> Option<File> needs { sql.Db } fails { sql.Error } {
+    if !storage_id_ok(id) { return .None }
+    sql.query_opt<File>("SELECT $FILE_COLUMNS FROM pbvex_files WHERE id = ?1 AND deleting = 0", [sql.text(id)])?
+}
+
+pub fn find_public_file(token: str) -> Option<File> needs { sql.Db } fails { sql.Error } {
+    if !is_hex(token, 64) { return .None }
+    sql.query_opt<File>("SELECT $FILE_COLUMNS FROM pbvex_files WHERE public_token = ?1 AND deleting = 0", [sql.text(token)])?
+}
+
+/// What `ctx.storage.getMetadata` returns.
+pub fn File.describe(f: File) -> Json {
+    let out = Json.object().with("storageId", Json.str(f.id)).with("kind", Json.str("file")).with("createdBy", Json.str(f.created_by)).with("filename", Json.str(f.name))
+        .with("contentType", Json.str(f.content_type)).with("size", Json.int(f.size)).with("sha256", Json.str(f.sha256)).with("extension", Json.str(extension(f.name, f.content_type)))
+    let m = f.image()
+    for k in ["kind", "extension", "width", "height", "thumbs"] { if m.get(k) is .Some(v) { out.set(k, v.to_owned()) } }
+    out
+}
+
+/// The image details of a file, or `Null` when it wasn't uploaded as an image.
+pub fn File.image(f: File) -> Json { if f.metadata == "" { Json.Null } else { Json.parse(f.metadata) ?? Json.Null } }
+
+priv fn extension(name: str, content_type: str) -> str {
+    let dot = name.len()
+    for i in 0..name.len() { if name.byte(i) == '.' { dot = i } }
+    if dot + 1 < name.len() && name.len() - dot <= 17 { return lower(name[dot + 1..name.len()].clone()) }
+    for (kind, ext) in [("text/plain", "asc"), ("text/html", "ehtml"), ("text/css", "css"), ("text/csv", "csv"), ("application/json", "json"), ("application/pdf", "pdf"), ("application/zip", "zip"),
+        ("image/gif", "gif"), ("image/jpeg", "jpg"), ("image/png", "png"), ("image/webp", "webp"), ("image/svg+xml", "svg"), ("audio/mpeg", "mp3"), ("video/mp4", "mp4")] {
+        if media_type(content_type) == kind { return ext.clone() }
+    }
+    ""
+}
+
+/// The type and subtype of a `Content-Type`, in lowercase, or empty when it is malformed.
+pub fn media_type(header: str) -> str {
+    let end = header.find(";") ?? header.len()
+    let kind = lower(header[0..end].trim().clone())
+    let slash = kind.find("/") ?? return ""
+    if slash == 0 || slash + 1 == kind.len() { return "" }
+    for b in std.bytes.of_str(kind) {
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || byte_in(b, "!#$$&^_.+-/*")) { return "" }
+    }
+    if kind[slash + 1..kind.len()].contains("/") { "" } else { kind }
+}
+
+// --- uploads ---
+
+/// Makes a one-time upload link. `policy` is the image policy of a field, or `Null`.
+pub fn upload_url(caller: str, policy: Json) -> str needs { sql.Db, Site, std.sys.Clock, std.sys.Random } fails { Invalid } {
+    let s = Site.settings()
+    let token = random_hex(32) ?? bad("cannot create an upload link")?
+    let id = "pbv_${random_hex(16) ?? bad("cannot create an upload link")?}"
+    let max: u64 = if s.token_max_bytes > 0 { std.num.min(s.token_max_bytes, s.max_file_bytes) } else { s.max_file_bytes }
+    let types = s.allowed_types.clone()
+    if policy.get("mimeTypes") is .Some(.Arr(list)) {
+        types = []
+        for t in list { if t is .Str(name) { types.push(name.clone()) } }
+    }
+    write_sql("INSERT INTO pbvex_upload_tokens (hash, file, expires, created_by, max_size, types, policy) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", [sql.text(sha256_hex(std.bytes.of_str(token))), sql.text(id), sql.int(now_ms() + s.upload_ttl_ms),
+        sql.text(caller), sql.int(max.to_i64()), sql.text(std.text.join(types, ",")), sql.text(if policy is .Null { "" } else { policy.encode() })]) ?? bad("cannot create an upload link")?
+    "${s.links()}${s.storage_path}/upload/$token"
+}
+
+/// The origin of file links, without a trailing slash, or empty for relative links.
+/// What links to files start with.
+pub fn link_origin(s: Settings) -> str { s.links() }
+
+priv fn Settings.links(s: Settings) -> str { trim_slash(if s.storage_url != "" { s.storage_url } else { s.app_url }) }
+
+@derive(sql.Row)
+priv struct Token { file: str, expires: i64, created_by: str, max_size: i64, types: str, policy: str, claim: str, consumed: i64 }
+
+priv const TOKEN_COLUMNS: str = "file, expires, created_by, max_size, types, policy, claim, consumed"
+
+/// Stores one upload and returns its record. The token works once, but a refused upload gives it back.
+pub fn receive_upload(token: str, content_type: str, name: str, data: [u8]) -> File needs { sql.Db, Blobs, Site, Signals, Workshop, std.sys.Random } fails { FileError } {
+    let hash = sha256_hex(std.bytes.of_str(token))
+    let claim = random_hex(16) ?? broke()?
+    let now = now_ms()
+    let got = sql.exec("UPDATE pbvex_upload_tokens SET claim = ?1, claim_expires = ?2 WHERE hash = ?3 AND consumed = 0 AND (claim = '' OR claim_expires < ?4) AND expires > ?4", [sql.text(claim), sql.int(now + Site.settings().claim_ttl_ms), sql.text(hash), sql.int(now)]) ?? broke()?
+    let row = sql.query_opt<Token>("SELECT $TOKEN_COLUMNS FROM pbvex_upload_tokens WHERE hash = ?1", [sql.text(hash)]) ?? broke()?
+    let t = row ?? no("unauthorized", "invalid upload token")?
+    if got == 0 {
+        if t.consumed != 0 { return no("upload_consumed", "upload token already consumed")? }
+        if t.expires <= now { return no("upload_expired", "upload token expired")? }
+        return no("upload_pending", "upload token is in use")?
+    }
+    store_upload(hash, claim, t, content_type, name, data) catch {
+        FileError { code, message } => {
+            let _ = sql.exec("UPDATE pbvex_upload_tokens SET claim = '' WHERE hash = ?1 AND claim = ?2 AND consumed = 0", [sql.text(hash), sql.text(claim)]) ?? 0
+            fail FileError { code: code.clone(), message: message.clone() }
+        }
+    }
+}
+
+/// Uses up the token and keeps the record of a stored file. Gives false when the database failed.
+priv fn keep_record(f: File, hash: str, claim: str, max_files: u64, seen: std.sync.Atomic<bool>) -> bool needs { sql.Db } fails { FileError } {
+    provide { NoteConflicts(seen) } { try {
+        sql.tx_with(write_mode()) { mut tx => provide { sql.InTx(tx.id()) } {
+            if max_files > 0 && sql.scalar<i64>("SELECT count(*) FROM pbvex_files", [])?.to_u64() >= max_files { fail FileError { code: "storage_full", message: "storage file cap reached" } }
+            if sql.exec("UPDATE pbvex_upload_tokens SET consumed = 1, claim = '' WHERE hash = ?1 AND claim = ?2 AND consumed = 0", [sql.text(hash), sql.text(claim)])? == 0 { fail FileError { code: "upload_pending", message: "upload token is in use" } }
+            write_sql("INSERT INTO pbvex_files ($FILE_COLUMNS) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", [sql.text(f.id), sql.text(f.sha256), sql.int(f.size), sql.text(f.content_type), sql.text(f.name), sql.text(f.created_by), sql.text(f.public_token), sql.text(f.metadata), sql.text(f.created)])?
+        } }?
+        true
+    } catch {
+        FileError { code, message } => no(code, message)?,
+        _ => false,
+    } }
+}
+
+priv fn store_upload(hash: str, claim: str, t: Token, content_type: str, name: str, data: [u8]) -> File needs { Workshop, sql.Db, Blobs, Site, Signals, std.sys.Random } fails { FileError } {
+    let s = Site.settings()
+    if data.len() == 0 { return no("bad_request", "empty upload")? }
+    if data.len().to_i64() > t.max_size || data.len() > s.max_file_bytes { return no("upload_too_large", "upload exceeds maximum allowed size")? }
+    let label = clean_name(name)?
+    let kind = media_type(content_type)
+    let metadata = ""
+    if t.policy != "" {
+        let (found, details) = check_image(data, Json.parse(t.policy) ?? broke()?)?
+        kind = found
+        metadata = details.encode()
+    } else {
+        if content_type == "" { return no("invalid_content", "missing Content-Type")? }
+        if kind == "" { return no("invalid_content", "malformed content type")? }
+        // Both what the sender claims and what the bytes are have to be allowed. The second is what is kept.
+        let allowed: Vec<str> = if t.types == "" { [] } else { t.types.split(",") }
+        if allowed.len() > 0 && !type_allowed(kind, allowed) { return no("invalid_content", "content type not allowed")? }
+        let real = sniff(data)
+        // Old Office files share one container, and only the sender knows which kind it is.
+        if real != "application/x-ole-storage" || !(kind == "application/msword" || kind == "application/vnd.ms-excel" || kind == "application/vnd.ms-powerpoint" || kind == "application/vnd.ms-outlook") { kind = real }
+        if allowed.len() > 0 && !type_allowed(kind, allowed) { return no("invalid_content", "content type not allowed")? }
+    }
+    let public_token = random_hex(32) ?? broke()?
+    let f = File { id: t.file.clone(), sha256: sha256_hex(data), size: data.len().to_i64(), content_type: kind, name: label, created_by: t.created_by.clone(), public_token, metadata, created: stamp(now_ms()) }
+    Blobs.put("${f.id}/blob", data) catch { e => fail unstored(e) }
+    let seen: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let tries: u64 = 0
+    let saved = loop {
+        let done: Result<bool, FileError> = try keep_record(f, hash, claim, s.max_files, seen)
+        if done is .Ok(false) { if try_again(seen, mut tries) { continue } }
+        match done {
+            .Ok(b) => { break b },
+            .Err(e) => {
+                drop_unsaved(f.id, hash, claim)
+                return no(e.code, e.message)?
+            },
+        }
+    }
+    if !saved {
+        drop_unsaved(f.id, hash, claim)
+        return broke()?
+    }
+    Signals.changed()
+    f
+}
+
+/// Removes the bytes of an upload that wasn't recorded, unless somebody else has used its link since: then they are theirs.
+priv fn drop_unsaved(id: str, hash: str, claim: str) needs { sql.Db, Blobs } {
+    let mine = sql.scalar<i64>("SELECT count(*) FROM pbvex_upload_tokens WHERE hash = ?1 AND claim = ?2 AND consumed = 0", [sql.text(hash), sql.text(claim)]) ?? 0
+    if mine > 0 { Blobs.remove(id) ?? {} }
+}
+
+pub fn type_allowed(kind: str, allowed: Vec<str>) -> bool {
+    for a in allowed {
+        let p = lower(a.trim().clone())
+        if p == "*" || p == kind { return true }
+        if p.ends_with("/*") && kind.starts_with(p[0..p.len() - 1]) { return true }
+    }
+    false
+}
+
+priv fn clean_name(name: str) -> str fails { FileError } {
+    if name == "" { return "upload" }
+    let n = name.replace("\u{0}", "")
+    if n == "" || n == "." || n.contains("..") || n.contains("/") || n.contains("\\") || n.contains("\u{FFFD}") { return no("bad_request", "invalid filename")? }
+    if n.len() > 255 { n[0..n.floor_char_boundary(255)].clone() } else { n }
+}
+
+/// Marks a file as deleted. Its bytes go once the change is committed, or at the next cleanup.
+pub fn delete_file(id: str) needs { sql.Db } fails { Invalid } {
+    if !storage_id_ok(id) { return bad("invalid storage id")? }
+    let n = sql.exec("UPDATE pbvex_files SET deleting = 1 WHERE id = ?1 AND deleting = 0", [sql.text(id)]) ?? bad("cannot delete the file")?
+    if n == 0 { return bad("storage file not found")? }
+}
+
+@derive(sql.Row)
+priv struct Id { id: str }
+
+/// Whether a file is recorded here, or may still be. It is recorded in the same transaction that uses up its token, so one of the two exists.
+priv fn owned(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT (SELECT count(*) FROM pbvex_files WHERE id = ?1) + (SELECT count(*) FROM pbvex_upload_tokens WHERE file = ?1 AND consumed = 0)", [sql.text(id)])? > 0
+}
+
+/// Finishes deletions. With `all`, also removes expired tokens and keys, and from the server's own
+/// directory the blobs that no record or token owns. Without it, stops after some files, so that nobody waits long.
+/// Gives false when this server may not delete what is waiting.
+pub fn clean_files(all: bool) -> bool needs { sql.Db, Blobs, Logs, Site, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, Invalid } {
+    if all {
+        let now = now_ms()
+        write_sql("DELETE FROM pbvex_url_keys WHERE expires < ?1", [sql.int(now)])?
+        write_sql("DELETE FROM pbvex_upload_tokens WHERE expires < ?1 AND claim_expires < ?1", [sql.int(now)])?
+    }
+    let doomed = sql.query_as<Id>("SELECT id FROM pbvex_files WHERE deleting = 1 LIMIT ?1", [sql.int(if all { 1000000 } else { 50 })])?
+    if doomed.len() == 0 && !all { return true }
+    if !may_delete()? { return false }
+    for f in doomed {
+        Blobs.remove(f.id)?
+        write_sql("DELETE FROM pbvex_files WHERE id = ?1 AND deleting = 1", [sql.text(f.id)])?
+    }
+    if !all { return true }
+    // A directory belongs to the database that is in it. With another database, the files can be of that one.
+    if !Blobs.own() || Site.settings().database_elsewhere { count_unknown()?; return true }
+    for id in Blobs.files()? { if !owned(id)? { Blobs.remove(id)? } }
+    true
+}
+
+// --- links ---
+
+@derive(sql.Row)
+priv struct UrlKey { id: str, secret: str }
+
+/// Makes sure that a signing key exists that is young enough to sign with.
+pub fn rotate_url_keys() needs { sql.Db, Site, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let s = Site.settings()
+    let now = now_ms()
+    if sql.scalar<i64>("SELECT count(*) FROM pbvex_url_keys WHERE created > ?1 AND expires > ?2", [sql.int(now - s.key_rotation_ms), sql.int(now)])? > 0 { return }
+    write_sql("INSERT INTO pbvex_url_keys (id, secret, created, expires) VALUES (?1, ?2, ?3, ?4)", [sql.text(random_hex(16)?), sql.text(random_hex(32)?), sql.int(now), sql.int(now + s.key_rotation_ms + s.key_grace_ms)])?
+}
+
+/// A link to a file, or `None` when there is no such file. `mode` is `identity` for links that only the
+/// caller can use, `capability` for links that anyone who has them can use for a while, or `public`.
+pub fn file_url(id: str, mode: str, caller: str) -> Option<str> needs { sql.Db, Site, std.sys.Clock, std.sys.Random } fails { Invalid } {
+    let f = (find_file(id) ?? bad("cannot create a file link")?) ?? return .None
+    let s = Site.settings()
+    if mode == "public" { return .Some("${s.links()}${s.storage_path}/public/${f.public_token}/blob.bin") }
+    let key = (sql.query_opt<UrlKey>("SELECT id, secret FROM pbvex_url_keys WHERE expires > ?1 ORDER BY created DESC LIMIT 1", [sql.int(now_ms() + s.url_ttl_ms)]) ?? bad("cannot create a file link")?) ?? bad("cannot create a file link")?
+    let pairs: Vec<(str, str)> = []
+    if mode == "capability" { pairs.push(("bnd", "capability")) }
+    pairs.push(("exp", "${(now_ms() + s.url_ttl_ms) / 1000}"))
+    pairs.push(("nonce", random_hex(16) ?? bad("cannot create a file link")?))
+    pairs.push(("pid", id.clone()))
+    pairs.push(("pol", "download"))
+    pairs.push(("sub", if mode == "capability" { "" } else { caller.clone() }))
+    pairs.push(("v", key.id.clone()))
+    let target = "${s.storage_path}/$id?${encode_query(pairs)}"
+    .Some("${s.links()}$target&sig=${b64url(link_mac(key.secret, target)?)}")
+}
+
+/// The signature of a link. The key is stored in hexadecimal.
+priv fn link_mac(secret: str, target: str) -> Vec<u8> fails { Invalid } {
+    let key: Vec<u8> = []
+    if (key.push_hex_decoded(secret) ?? 0) != 32 { return bad("a stored signing key is damaged")? }
+    std.crypto.hmac_sha256(key, std.bytes.of_str(target)).to_vec()
+}
+
+/// Checks a signed link and returns how it may be cached.
+pub fn check_link(id: str, query: Vec<(str, str)>, caller: str) -> str needs { sql.Db, Site, std.sys.Clock } fails { FileError } {
+    let kept: Vec<(str, str)> = []
+    let sig = ""
+    for (k, v) in query {
+        if k == "sig" { sig = v.clone() } else if k != "thumb" { kept.push((k.clone(), v.clone())) }
+    }
+    let secret = sql.scalar_opt<str>("SELECT secret FROM pbvex_url_keys WHERE id = ?1 AND expires > ?2", [sql.text(first_of(kept, "v")), sql.int(now_ms())]) ?? broke()?
+    let given = b64url_decode(sig) ?? no("forbidden", "signed url invalid")?
+    let mac = link_mac(secret ?? no("forbidden", "signed url invalid")?, "${Site.settings().storage_path}/$id?${encode_query(kept)}") ?? broke()?
+    if !std.crypto.ct_eq(given, mac) { return no("forbidden", "signed url invalid")? }
+    let bound = first_of(kept, "bnd")
+    let subject = first_of(kept, "sub")
+    if first_of(kept, "pid") != id || first_of(kept, "pol") != "download" || (bound != "" && (bound != "capability" || subject != "")) { return no("forbidden", "signed url invalid")? }
+    if bound == "" && subject != caller { return no("forbidden", "signed url does not match caller")? }
+    let left = (std.num.parse_i64(first_of(kept, "exp")) ?? 0) - now_ms() / 1000
+    if left <= 0 { return no("unauthorized", "signed url expired")? }
+    if bound == "" && subject != "" { "private, max-age=$left" } else { "public, max-age=$left" }
+}
+
+/// The first value of a query parameter, or empty.
+pub fn first_of(pairs: Vec<(str, str)>, name: str) -> str {
+    for (k, v) in pairs { if k == name { return v.clone() } }
+    ""
+}
+
+pub fn encode_query(pairs: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for (k, v) in pairs { out.push("${percent(k)}=${percent(v)}") }
+    std.text.join(out, "&")
+}
+
+pub fn percent(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || byte_in(b, "-_.~") { out.push(s[i..i + 1]) } else { out.push("%${hex([b]).upper()}") }
+    }
+    out
+}
+
+pub fn byte_in(b: u8, set: str) -> bool {
+    for i in 0..set.len() { if set.byte(i) == b { return true } }
+    false
+}

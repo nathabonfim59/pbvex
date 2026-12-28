@@ -1,0 +1,72 @@
+/// Keeps the server running: `pbvex serve` starts the server as a process of its own and starts it again when a
+/// fault ends it. Engines (`engine.blood`) already keep the faults of JavaScript and images away from it.
+namespace pbvex
+
+priv const LOOK_NS: u64 = 50000000
+/// A server that ran for this long had started well.
+priv const SETTLED_NS: u64 = 10000000000
+/// How often in a row it may end soon after starting.
+priv const MAX_EARLY: u64 = 8
+
+/// How long to wait before starting again, after this many early ends in a row.
+pub fn restart_delay_ms(early: u64) -> u64 { if early <= 1 { 0 } else { std.num.min(125 << std.num.min(early - 1, 10), 5000) } }
+
+/// The exit status when a process ended by its own decision, or `None` when a fault or a signal ended it.
+priv fn decided(end: std.sys.Exit) -> Option<u8> {
+    match end { .Code { code } => if code == 101 { .None } else { .Some(code) }, _ => .None }
+}
+
+/// Starts this program again with `args`, and keeps it running until it ends by itself or somebody stops it.
+pub fn stand_guard(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.SignalWatcher.close(move signals) catch { _ => {} } }
+    let early: u64 = 0
+    loop {
+        let start = std.sys.Clock.now()
+        let end = watch(args, signals)?
+        if end is .Some(status) { return status }
+        early = if std.sys.Clock.now() - start >= SETTLED_NS { 1 } else { early + 1 }
+        if early > MAX_EARLY {
+            std.sys.Stdio.eprintln("Error: the server keeps ending because of a fault")
+            return 101
+        }
+        std.sys.Stdio.eprintln("The server ended because of a fault. Starting it again.")
+        let pause = restart_delay_ms(early)
+        if pause > 0 { if std.sys.Signals.wait(signals, .Some(pause * 1000000))? is .Some(_) { return 0 } }
+    }
+}
+
+/// Runs the server once. The result is its exit status, or `None` when it has to be started again.
+priv fn watch(args: Vec<str>, signals: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Process, std.sys.Signals, std.sys.Fs } fails { std.sys.IoError } {
+    let cmd = std.sys.command(own_program()?)
+    cmd.args.push("serve-guarded")
+    cmd.args.push("${std.sys.Process.pid()}")
+    for a in args { cmd.args.push(a.clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    let told = false
+    loop {
+        let end = child.try_wait() catch { std.sys.IoError { kind, path } => { std.sys.IoChild.abort(move child); fail std.sys.io(kind, path) } }
+        if end is .Some(e) {
+            std.sys.IoChild.abort(move child)
+            return if told { .Some(decided(e) ?? 0) } else { decided(e) }
+        }
+        let s = std.sys.Signals.wait(signals, .Some(LOOK_NS)) catch { std.sys.IoError { .. } => .None }
+        if s is .Some(which) {
+            told = true
+            std.sys.Process.kill(child.pid().to_u64(), if which is .Int { 2 } else { 15 }) catch { _ => {} }
+        }
+    }
+}
+
+/// How to start this program again. Linux has a name for the running program that stays right when an upgrade replaces the
+/// file; elsewhere it is the file's path.
+pub fn own_program() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("/proc/self/exe")? { "/proc/self/exe" } else { std.sys.Process.self_path()? }
+}
+
+/// Whether the process that watches over this one is gone. `guard` is 0 when there is none.
+pub fn abandoned(guard: u64) -> bool needs { std.sys.Process } {
+    if guard == 0 { return false }
+    // A process that may not be signalled exists.
+    match try std.sys.Process.kill(guard, 0) { .Ok(_) => false, .Err(e) => e.code == std.os.ESRCH }
+}

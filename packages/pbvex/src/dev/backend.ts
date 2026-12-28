@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { ChildProcess } from 'node:child_process';
 import { spawnServer } from '@pbvex/server';
 import type { ResolvedConfig } from '../config/config.js';
+import { announceDevServer, ignoreDevFiles } from './running.js';
 
 export interface ManagedBackend {
   token: string;
@@ -14,7 +15,6 @@ export interface ManagedBackend {
 export interface ManagedBackendOptions {
   debug?: boolean;
   adminUI?: boolean;
-  pocketbaseMigrationsDir?: string;
   storageBaseUrl?: string;
 }
 
@@ -22,20 +22,13 @@ export function managedBackendEnv(token: string, base: NodeJS.ProcessEnv = proce
   return { ...base, PBVEX_DEV_DEPLOY_TOKEN: token, PBVEX_HANDLER_LOG_STDERR: '1' };
 }
 
-export function applicationPocketBaseMigrationsDir(rootDir: string, override?: string): string {
-  return override
-    ? path.resolve(rootDir, override)
-    : path.join(rootDir, 'pbvex', 'pocketbaseMigrations');
-}
-
 export function managedBackendArgs(
   dataDir: string,
   address: string,
   options: ManagedBackendOptions = {},
 ): string[] {
-  const args = ['--dir', dataDir, '--hooksWatch=false'];
+  const args = ['--dir', dataDir];
   if (options.debug) args.push('--dev=true');
-  if (options.pocketbaseMigrationsDir) args.push('--migrationsDir', options.pocketbaseMigrationsDir);
   if (options.storageBaseUrl) args.push('--storageBaseUrl', options.storageBaseUrl);
   args.push('serve');
   if (options.adminUI !== false) args.push('--admin-ui');
@@ -61,13 +54,17 @@ function localListenAddress(rawURL: string): { origin: string; address: string }
   return { origin: url.origin, address: `${host}:${port}` };
 }
 
-async function healthy(origin: string): Promise<boolean> {
+async function answers(url: string): Promise<boolean> {
   try {
-    const response = await fetch(`${origin}/api/health`, { signal: AbortSignal.timeout(500) });
+    const response = await fetch(url, { signal: AbortSignal.timeout(500) });
     return response.ok;
   } catch {
     return false;
   }
+}
+
+function healthy(origin: string): Promise<boolean> {
+  return answers(`${origin}/api/health`);
 }
 
 function childExit(child: ChildProcess): Promise<void> {
@@ -122,12 +119,12 @@ export async function startManagedBackend(config: ResolvedConfig, options: Manag
   }
 
   const dataDir = path.join(config.rootDir, '.pbvex', 'dev', config.target, 'pb_data');
+  ignoreDevFiles(config.rootDir);
   await mkdir(dataDir, { recursive: true });
   const token = randomBytes(32).toString('base64url');
   const env = managedBackendEnv(token);
   const serverArgs = managedBackendArgs(dataDir, address, {
     ...options,
-    pocketbaseMigrationsDir: applicationPocketBaseMigrationsDir(config.rootDir, options.pocketbaseMigrationsDir),
     storageBaseUrl: options.storageBaseUrl ?? origin,
   });
   const child = spawnServer(serverArgs, {
@@ -146,6 +143,10 @@ export async function startManagedBackend(config: ResolvedConfig, options: Manag
 
   console.log(`PBVex backend ready at ${origin}`);
   console.log(`PBVex data: ${dataDir}`);
-  if (options.adminUI !== false) console.log(`PocketBase dashboard: ${origin}/_/`);
-  return { token, dataDir, close: () => stopChild(child) };
+  if (options.adminUI !== false && await answers(`${origin}/_/`)) console.log(`Dashboard: ${origin}/_/`);
+  const withdraw = announceDevServer(config.rootDir, config.url, token);
+  child.once('exit', withdraw);
+  process.once('exit', withdraw);
+  if (child.exitCode !== null || child.signalCode !== null) withdraw();
+  return { token, dataDir, close: () => { withdraw(); return stopChild(child); } };
 }

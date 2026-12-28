@@ -1,0 +1,169 @@
+/// What the server does on its own: scheduled functions, cron schedules and cleaning up.
+namespace pbvex
+
+priv const POLL_NS: u64 = 2000000000
+priv const KEEP_JOBS_MS: i64 = 604800000
+priv const CRON_NAMESPACE: str = "root"
+
+/// Whether the server is stopping, and a bell for those who wait for work.
+pub shareable service Clockwork {
+    fn stopping() -> bool
+    fn stop()
+    /// Waits until something may be due, for at most `ns`.
+    fn wait_for_job(ns: u64)
+    fn wake()
+}
+
+priv fn drop_bell(move c: std.sync.Channel<bool>) { std.sync.Channel.release(move c) }
+
+pub layer Running: Clockwork {
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    // A wake that finds nobody waiting stays in the channel, so it isn't lost.
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new<bool>(8)
+    defer drop_bell(move bell)
+    fn stopping() -> bool { over.load(.Acquire) }
+    fn stop() {
+        over.store(true, .Release)
+        bell.close()
+    }
+    fn wait_for_job(ns: u64) { let _ = bell.recv_timeout(ns) }
+    fn wake() { let _ = bell.try_send(true) }
+}
+
+/// Runs due jobs until the server stops. Several of these run side by side.
+pub fn run_jobs(keys: KeyRing) needs { Backend, Loaded, Clockwork } {
+    while !Clockwork.stopping() {
+        let claimed = claim_job() catch { _ => { Logs.write("error", "PBVex could not look for due jobs", Json.object()); .None } }
+        let .Some(j) = claimed else {
+            let wait = POLL_NS
+            let due = next_due() ?? .None
+            if due is .Some(at) { wait = std.num.min(wait, (std.num.max(at - now_ms(), 0) * 1000000 + 1000000).to_u64()) }
+            Clockwork.wait_for_job(wait)
+            continue
+        }
+        // There may be more to do, for another runner.
+        Clockwork.wake()
+        run_job(keys, j) catch { e => Logs.write("error", "PBVex job could not be recorded", Json.object().with("jobId", Json.str(j.id)).with("error", Json.str("$e"))) }
+    }
+}
+
+priv fn run_job(keys: KeyRing, j: Job) needs { Backend, Loaded } fails { sql.Error } {
+    let got = try load_deployment(j.deployment)
+    match move got {
+        .Err(_) => fail_job(j.id, j.lease, "snapshot_mismatch", "scheduled deployment snapshot mismatch")?,
+        .Ok(d) => {
+            let done: Result<(), sql.Error> = std.sync.Shared.with(d) { d => try run_job_on(d, keys, j) }
+            std.sync.Shared.release(move d)
+            done?
+        },
+    }
+    // Whatever happened, the state of the job has changed.
+    Signals.changed()
+}
+
+priv fn run_job_on(d: Deployment, keys: KeyRing, j: Job) needs { Backend } fails { sql.Error } {
+    if d.hash != j.bundle { return fail_job(j.id, j.lease, "snapshot_mismatch", "scheduled deployment snapshot mismatch")? }
+    let f = d.manifest.function(j.function)
+    if f is .None { return fail_job(j.id, j.lease, "not_found", "scheduled function unavailable: function not found")? }
+    let caller = Caller { request_id: "job-${j.id}", origin: "scheduler", job: .Some((j.id.clone(), j.lease.clone())) }
+    let out = try call_function(d, keys, j.function, Json.parse(j.args) ?? Json.object(), caller)
+    match out {
+        // A mutation has already recorded its result, with its writes.
+        .Ok(v) => { let _ = complete_job(j.id, j.lease, v)? },
+        .Err(.App { category, .. }) => fail_job(j.id, j.lease, "application_error", "application error: $category")?,
+        .Err(.Canceled) => {},
+        .Err(.Denied) => defer_job(j)?,
+        .Err(e) => {
+            log_failure(e, f, caller)
+            postpone_job(j) catch { std.os.Errno { .. } => {}, _ => ? }
+        },
+    }
+}
+
+/// Puts a job off for a minute because the operator's policy refused it. That isn't an attempt.
+priv fn defer_job(j: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    write_sql("UPDATE pbvex_jobs SET status = 'pending', due = ?3, attempts = attempts - 1, lease = '', lease_ends = 0 WHERE id = ?1 AND status = 'running' AND lease = ?2", [sql.text(j.id), sql.text(j.lease), sql.int(now_ms() + 60000)])?
+}
+
+priv fn digits_at(text: str, at: u64) -> u64 { std.num.parse_u64(text[at..at + 2]) ?? 0 }
+
+/// Adds the jobs of the cron schedules that are due in this minute.
+pub fn enqueue_crons() needs { Backend, Loaded, Clockwork } fails { sql.Error, std.os.Errno, DeployError } {
+    let now = now_ms()
+    let minute = now / 60000
+    if get_state("cron_minute")? == .Some(std.text.show(minute)) { return }
+    // Of several servers, one gets the minute.
+    if sql.exec("INSERT INTO pbvex_state (key, value) VALUES ('cron_minute', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE pbvex_state.value <> excluded.value", [sql.text(std.text.show(minute))])? == 0 { return }
+    if active_id()? == "" { return }
+    let text = stamp(now)
+    let weekday = ((now / 86400000 + 4) % 7).to_u64()
+    let (minutes, hours, day, month) = (digits_at(text, 14), digits_at(text, 11), digits_at(text, 8), digits_at(text, 5))
+    let d = active_deployment()?
+    let due: Vec<(str, str, str, Json)> = std.sync.Shared.with(d) { d =>
+        let out: Vec<(str, str, str, Json)> = []
+        for c in d.manifest.crons { if c.schedule.due(minutes, hours, day, month, weekday) { out.push((d.id.clone(), d.hash.clone(), c.function.clone(), c.args.clone())) } }
+        out
+    }
+    std.sync.Shared.release(move d)
+    for (id, hash, function, args) in due { let _ = add_job(id, hash, function, args, CRON_NAMESPACE, now)? }
+    if due.len() > 0 { Clockwork.wake() }
+}
+
+/// Repeats what has to happen now and then, until the server stops.
+pub fn keep_house(clean_every_ms: i64, guard: u64) needs { Backend, Loaded, Live, Clockwork, std.sys.Fs } {
+    let started = now_ms()
+    let (pinged, cleaned, pruned, looked) = (started, started, started, started)
+    let minute: i64 = 0
+    let look_ms = std.num.min(clean_every_ms, LOOK_MS)
+    let (sweep_from, watched) = (started, started)
+    while !Clockwork.stopping() {
+        pause_ms(250)
+        let now = now_ms()
+        if now / 60000 != minute {
+            minute = now / 60000
+            enqueue_crons() catch { _ => Logs.write("error", "PBVex cron jobs could not be added", Json.object()) }
+        }
+        if now - looked >= 1000 {
+            looked = now
+            Gate.settle()
+            Live.expire(now)
+            // What functions deleted counts until its bytes are gone. A bucket that fails or belongs to another server gets time.
+            if now >= sweep_from && !(clean_files(false) ?? false) { sweep_from = now_ms() + look_ms }
+            // Nobody could stop a server whose guard is gone, and it would keep the port.
+            if abandoned(guard) { std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15) catch { _ => {} } }
+        }
+        if now - watched >= look_ms {
+            watched = now
+            // Notices a server that runs on a copy of the data, and lets that one notice this.
+            let _ = may_delete() ?? false
+        }
+        if now - pinged >= 30000 {
+            pinged = now
+            Engines.tidy()
+            Live.ping()
+        }
+        if now - cleaned >= clean_every_ms {
+            cleaned = now
+            rotate_url_keys() catch { _ => Logs.write("error", "PBVex could not rotate its storage keys", Json.object()) }
+            let _ = clean_files(true) catch { _ => { Logs.write("error", "PBVex could not clean up its storage", Json.object()); false } }
+        }
+        if now - pruned >= 3600000 {
+            pruned = now
+            prune_jobs(KEEP_JOBS_MS) catch { e => Logs.write("error", "PBVex could not remove old jobs", Json.object().with("error", Json.str("$e"))) }
+            prune_limits() catch { e => Logs.write("error", "PBVex could not remove old counters", Json.object().with("error", Json.str("$e"))) }
+            prune_codes() catch { e => Logs.write("error", "PBVex could not remove old codes", Json.object().with("error", Json.str("$e"))) }
+        }
+    }
+}
+
+// --- account mail ---
+
+/// Queues messages about accounts for `deliver_mail`.
+pub layer MailQueue(queue: std.sync.Channel<Mail>): Outbox { fn post(m: Mail) { let _ = queue.try_send(m.clone()) } }
+
+pub fn deliver_mail(queue: std.sync.Channel<Mail>) needs { Mailer, Logs } {
+    loop {
+        let m = queue.recv() catch { _ => return }
+        Mailer.send(m) catch { Invalid { message } => Logs.write("error", "PBVex could not send an account email", Json.object().with("error", Json.str(message))) }
+    }
+}

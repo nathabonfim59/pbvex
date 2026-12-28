@@ -1,0 +1,617 @@
+/// The admin API: what the dashboard shows and changes. `admin` in api.blood lets only administrators in here.
+namespace pbvex
+
+/// What the HTTP API needs besides what running functions needs.
+pub bundle Extra = { Journal, Tries, Peers }
+
+/// What the server was started with, as far as the settings page shows it.
+pub struct About {
+    pub version: str = ""
+    pub started: i64 = 0
+    pub listen: str = ""
+    pub database: str = ""
+    pub bucket: str = ""
+    pub endpoint: str = ""
+}
+
+pub fn describe_server(c: Config, version: str) -> About needs { std.sys.Clock } {
+    let out = About { version: version.clone(), started: now_ms(), listen: "${show_ip(c.addr)}:${c.port}", database: describe_database(c) }
+    if c.s3 is .Some(b) {
+        out.bucket = b.name.clone()
+        out.endpoint = without_password(b.endpoint)
+    }
+    out
+}
+
+/// Where the data is, without anything secret.
+priv fn describe_database(c: Config) -> str {
+    if c.database == "" { return "${c.dir}/pbvex.db" }
+    if is_turso(c.database) { return without_password(c.database.split("?")[0]) }
+    let a = read_address(c.database) ?? return "Postgres"
+    "postgres://${a.host}:${a.port}/${a.database}"
+}
+
+/// An address without the name and password that can be part of it.
+pub fn without_password(url: str) -> str {
+    let mark = url.find("://") ?? url.len()
+    let host: u64 = if mark < url.len() { mark + 3 } else { 0 }
+    let rest = url[host..url.len()].clone()
+    let end = rest.find("/") ?? rest.len()
+    let at: Option<u64> = .None
+    // The last one counts, because a password can have one too.
+    for i in 0..end { if rest.byte(i) == '@' { at = .Some(i) } }
+    let .Some(i) = at else { return url.clone() }
+    "${url[0..host]}${rest[i + 1..rest.len()]}"
+}
+
+priv const PAGE_BYTES: u64 = 4194304
+priv const MAX_ADMIN_BODY: u64 = 8388608
+
+// --- small things ---
+
+priv fn db_down<T>() -> T fails { ApiError } { reject(500, "internal", "Internal server error.")? }
+
+priv fn unknown<T>(what: str) -> T fails { ApiError } { reject(404, "not_found", "$what not found.")? }
+
+priv fn text_or_null(s: str) -> Json { if s == "" { Json.Null } else { Json.str(s) } }
+
+priv fn time_or_null(ms: i64) -> Json { if ms == 0 { Json.Null } else { Json.str(iso_ms(ms)) } }
+
+priv fn stamp_or_null(s: str) -> Json { if parse_stamp(s) is .Some(ms) { Json.str(iso_ms(ms)) } else { Json.Null } }
+
+priv fn without(j: Json, key: str) -> Json {
+    let out = Json.object()
+    if j is .Obj(members) { for m in members { if m.key != key { out.set(m.key, m.value.clone()) } } }
+    out
+}
+
+priv fn part_of(parts: Vec<str>, i: u64) -> str { if i < parts.len() { parts[i].clone() } else { "" } }
+
+/// Reads the body of a request, which can only have these members.
+priv fn admin_body(a: Ask, allowed: Vec<str>) -> Json fails { ApiError } {
+    if a.body.len() > MAX_ADMIN_BODY { return reject(413, "bad_request", "Request body too large.")? }
+    let j = Json.parse_bytes(a.body) ?? bad_ask("Invalid request body.")?
+    let .Obj(members) = j else { return bad_ask("Invalid request body.")? }
+    for m in members { if !allowed.contains(m.key) { return bad_ask("Unknown member \"${cut_text(m.key, 64)}\".")? } }
+    j
+}
+
+/// Text in a body that can be left out or null.
+priv fn maybe_text(j: Json, key: str) -> str fails { ApiError } {
+    match j.get(key) { .None | .Some(.Null) => "", .Some(.Str(s)) => s.clone(), _ => bad_ask("\"$key\" must be text.")? }
+}
+
+priv fn page_limit(a: Ask) -> u64 fails { ApiError } {
+    let given = first_of(a.query, "limit")
+    let n: u64 = if given == "" { 50 } else { std.num.parse_u64(given) ?? bad_ask("Invalid limit.")? }
+    if n == 0 || n > 200 { return bad_ask("Invalid limit.")? }
+    n
+}
+
+priv fn number_asked(a: Ask, name: str) -> u64 fails { ApiError } {
+    let given = first_of(a.query, name)
+    let n: u64 = if given == "" { 0 } else { std.num.parse_u64(given) ?? bad_ask("Invalid $name.")? }
+    if n > 9007199254740991 { return bad_ask("Invalid $name.")? }
+    n
+}
+
+/// Where a page of a list ends that is sorted by time and id.
+priv fn list_cursor(created: str, id: str) -> Json { Json.str(b64url(std.bytes.of_str(Json.object().with("t", Json.str(created)).with("i", Json.str(id)).encode()))) }
+
+priv fn list_start(a: Ask) -> (str, str) fails { ApiError } {
+    let given = first_of(a.query, "cursor")
+    // Every time sorts before this one.
+    if given == "" { return ("9999", "") }
+    let j = Json.parse_bytes(b64url_decode(given) ?? bad_ask("Invalid cursor.")?) ?? bad_ask("Invalid cursor.")?
+    let t = j.text("t") ?? bad_ask("Invalid cursor.")?
+    let i = j.text("i") ?? bad_ask("Invalid cursor.")?
+    if t.len() > 64 || i.len() > 128 || i.contains("\0") || t.contains("\0") { return bad_ask("Invalid cursor.")? }
+    (t, i)
+}
+
+/// What is searched for, in lowercase and as part of a `LIKE` pattern.
+priv fn like_part(text: str) -> str { lower(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") }
+
+priv fn search_text(a: Ask, name: str) -> str fails { ApiError } {
+    let s = first_of(a.query, name)
+    if s.len() > 256 || s.contains("\0") { return bad_ask("Invalid $name.")? }
+    s
+}
+
+/// Notes that an administrator changed something. Values never belong in `about`.
+pub fn note_change(admin: str, action: str, about: Vec<(str, str)>) needs { Logs } {
+    let fields = Json.object().with("action", Json.str(action)).with("admin", Json.str(admin))
+    for (k, v) in about { if v != "" { fields.set(k, Json.str(v)) } }
+    Logs.write("info", "PBVex admin change", fields)
+}
+
+/// The active deployment, which the caller releases.
+priv fn need_active() -> std.sync.Shared<Deployment> needs { Backend, Loaded } fails { ApiError } {
+    if (active_id() ?? db_down<str>()?) == "" { fail ApiError { status: 404, code: "not_found", message: "No active deployment." } }
+    active_deployment() catch { _ => fail ApiError { status: 500, code: "internal", message: "Internal server error." } }
+}
+
+/// Answers a request of an administrator, whose account id is `me`.
+pub fn admin_api(a: Ask, o: WebOptions, keys: KeyRing, parts: Vec<str>, me: str) -> HttpOut needs { Api } fails { ApiError } {
+    let (what, id, verb) = (part_of(parts, 2), part_of(parts, 3), part_of(parts, 4))
+    let n = parts.len() - 2
+    for i in 2..parts.len() { if parts[i] == "" { return reject(404, "not_found", "Not found.")? } }
+    match "${a.method} $what $n" {
+        "GET overview 1" => json_page(200, overview(o)?),
+        "GET deployments 1" => json_page(200, admin_deployments("")?),
+        "GET deployments 2" => json_page(200, admin_deployments(id)?),
+        "GET tables 1" => json_page(200, admin_tables()?),
+        "POST documents 1" => write_documents("add", a, keys, me, "")?,
+        "GET documents 2" => read_document(a, keys, id)?,
+        "PATCH documents 2" => write_documents("change", a, keys, me, id)?,
+        "POST documents 2" if id == "query" => query_documents(a, keys)?,
+        "POST documents 2" if id == "delete" => write_documents("delete", a, keys, me, "")?,
+        "GET functions 1" => json_page(200, admin_functions()?),
+        "POST functions 2" if id == "run" => run_function(a, keys, me)?,
+        "GET logs 1" => json_page(200, Journal.lines(log_search(a)?)),
+        "GET runs 1" => json_page(200, Journal.runs(log_search(a)?)),
+        "GET crons 1" => json_page(200, admin_crons()?),
+        "POST crons 3" if verb == "run" => run_cron(id, me)?,
+        "GET files 1" => json_page(200, admin_files(a)?),
+        "POST files 2" if id == "upload" => admin_upload(me)?,
+        "POST files 3" if verb == "link" => json_page(200, admin_link(id)?),
+        "DELETE files 2" => remove_file(id, me)?,
+        "GET groups 1" => json_page(200, admin_groups()?),
+        "PATCH groups 2" => json_page(200, change_group(a, id, me)?),
+        "GET accounts 1" => json_page(200, admin_accounts(a)?),
+        "POST accounts 4" if part_of(parts, 5) == "sign-out" => sign_out(id, verb, me)?,
+        "GET settings 1" => json_page(200, admin_settings(o)?),
+        _ => reject(404, "not_found", "Not found.")?,
+    }
+}
+
+// --- overview and deployments ---
+
+priv fn table_count(m: Manifest) -> i64 {
+    let n = member_list(m.schema, "tables").len()
+    for x in m.mounts { n += member_list(x.schema, "tables").len() }
+    n.to_i64()
+}
+
+@derive(sql.Row)
+priv struct Tally { name: str, n: i64 }
+
+priv fn file_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) ?? return 0
+    s.len
+}
+
+priv fn overview(o: WebOptions) -> Json needs { Api } fails { ApiError } {
+    let current = active_id() ?? db_down()?
+    let active: Json = Json.Null
+    let tables: i64 = 0
+    let documents: i64 = 0
+    if current != "" {
+        let row = deployment_rows(current)?
+        if row.len() > 0 { active = Json.object().with("deploymentId", Json.str(current)).with("activatedAt", time_or_null(row[0].activated)) }
+        let d = need_active()?
+        let all = std.sync.Shared.with(d) { d => spaces(d.manifest) }
+        std.sync.Shared.release(move d)
+        for (space, schema) in all {
+            for t in member_list(schema, "tables") {
+                tables += 1
+                documents += (count_rows(space, t.text("tableName") ?? "") ?? db_down()?).to_i64()
+            }
+        }
+    }
+    let (files, bytes) = file_totals()?
+    let admins = sql.scalar<i64>("SELECT count(*) FROM pbvex_accounts WHERE grp = ?1", [sql.text(ADMINS_ID)]) ?? db_down()?
+    let everyone = sql.scalar<i64>("SELECT count(*) FROM pbvex_accounts", []) ?? db_down()?
+    let jobs = Json.object()
+    for s in ["pending", "running", "completed", "failed", "canceled"] { jobs.set(s, Json.int(0)) }
+    for t in sql.query_as<Tally>("SELECT status AS name, count(*) AS n FROM pbvex_jobs GROUP BY status", []) ?? db_down()? { jobs.set(t.name, Json.int(t.n)) }
+    let path = o.about.database.clone()
+    let size: Json = Json.Null
+    if std.sys.Fs.exists(path) ?? false { size = Json.int((file_bytes(path) + file_bytes("$path-wal")).to_i64()) }
+    else {
+        let ask = if on_postgres() { "SELECT pg_database_size(current_database())" } else { "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()" }
+        if (try sql.scalar<i64>(ask, [])) is .Ok(n) { size = Json.int(n) }
+    }
+    Json.object().with("version", Json.str(o.about.version)).with("startedAt", Json.str(iso_ms(o.about.started))).with("now", Json.str(iso_ms(now_ms()))).with("activeDeployment", active)
+        .with("counts", Json.object().with("tables", Json.int(tables)).with("documents", Json.int(documents)).with("files", Json.int(files)).with("fileBytes", Json.int(bytes)).with("accounts", Json.int(everyone - admins)).with("admins", Json.int(admins)).with("jobs", jobs))
+        .with("databaseBytes", size)
+}
+
+/// A deployment without its code.
+@derive(sql.Row)
+priv struct Shipped { id: str, manifest: str, hash: str, size: i64, created: i64, activated: i64, active: i64 }
+
+/// The deployment with this id, or all of them, newest first.
+priv fn deployment_rows(id: str) -> Vec<Shipped> needs { sql.Db } fails { ApiError } {
+    sql.query_as<Shipped>("SELECT id, manifest, hash, size, created, activated, active FROM pbvex_deployments WHERE ?1 = '' OR id = ?1 ORDER BY created DESC, id DESC", [sql.text(id)]) ?? db_down()?
+}
+
+priv fn admin_deployments(id: str) -> Json needs { sql.Db } fails { ApiError } {
+    let previous = (get_state("previous") ?? db_down()?) ?? ""
+    let list: Vec<Json> = []
+    for r in deployment_rows(id)? {
+        let out = Json.object().with("deploymentId", Json.str(r.id)).with("createdAt", Json.str(iso_ms(r.created))).with("activatedAt", time_or_null(r.activated)).with("active", .Bool(r.active != 0)).with("previous", .Bool(r.active == 0 && r.id == previous))
+            .with("bundle", Json.object().with("sha256", Json.str(r.hash)).with("size", Json.int(r.size)))
+        let m = Manifest.parse(Json.parse(r.manifest) ?? Json.Null) ?? db_down()?
+        out.set("counts", Json.object().with("functions", Json.int(m.functions.len().to_i64())).with("tables", Json.int(table_count(m))).with("crons", Json.int(m.crons.len().to_i64())).with("components", Json.int(m.mounts.len().to_i64())))
+        if id != "" { return out.with("manifest", m.json.clone()) }
+        list.push(out)
+    }
+    if id != "" { return unknown("Deployment")? }
+    Json.object().with("deployments", .Arr(list))
+}
+
+// --- functions ---
+
+priv fn component_path(m: Manifest, f: Function) -> str { if m.mount_of(f.module) is .Some(x) { x.path.clone() } else { "" } }
+
+priv fn admin_functions() -> Json needs { Api } fails { ApiError } {
+    if (active_id() ?? db_down()?) == "" { return Json.object().with("deploymentId", Json.Null).with("functions", .Arr([])) }
+    let d = need_active()?
+    let out = std.sync.Shared.with(d) { d =>
+        let list: Vec<Json> = []
+        for f in d.manifest.functions {
+            let route: Json = Json.Null
+            if f.route is .Some(r) { route = Json.object().with("method", Json.str(r.method)).with("path", Json.str(r.path)).with("prefix", Json.str(r.prefix)) }
+            list.push(Json.object().with("name", Json.str(f.name)).with("component", Json.str(component_path(d.manifest, f))).with("module", Json.str(f.module)).with("export", Json.str(f.export)).with("type", Json.str(f.kind))
+                .with("visibility", Json.str(if f.public { "public" } else { "internal" })).with("args", f.args.clone() ?? Json.Null).with("returns", f.returns.clone() ?? Json.Null).with("route", route))
+        }
+        Json.object().with("deploymentId", Json.str(d.id)).with("functions", .Arr(list))
+    }
+    std.sync.Shared.release(move d)
+    out
+}
+
+priv fn run_function(a: Ask, keys: KeyRing, me: str) -> HttpOut needs { Api } fails { ApiError } {
+    let b = admin_body(a, ["name", "args", "as"])?
+    let name = maybe_text(b, "name")?
+    let args: Json = if b.get("args") is .Some(x) { x.to_owned() } else { Json.object() }
+    let caller = Caller { request_id: a.id.clone(), origin: "admin" }
+    if b.get("as") is .Some(someone) {
+        if !(someone is .Null) {
+            let g = (find_group(maybe_text(someone, "group")?) ?? db_down()?) ?? unknown("Group")?
+            let account = (find_account(g.id, maybe_text(someone, "id")?) ?? db_down()?) ?? unknown("Account")?
+            // Functions see administrators as nobody.
+            if g.id != ADMINS_ID { caller.identity = account.identity(g) }
+        }
+    }
+    let d = need_active()?
+    let kind = std.sync.Shared.with(d) { d => if d.manifest.function(name) is .Some(f) { f.kind.clone() } else { "" } }
+    if kind == "" || kind == "httpAction" {
+        std.sync.Shared.release(move d)
+        if kind == "" { return unknown("Function")? }
+        return bad_ask("An HTTP action runs when its address is called.")?
+    }
+    let mark = Journal.newest()
+    let start = std.sys.Clock.now()
+    let got: Result<Json, CallError> = std.sync.Shared.with(d) { d => try call_function(d, keys, name, args, caller) }
+    let took = (std.sys.Clock.now() - start) / 1000000
+    let printed: Vec<Json> = []
+    if Journal.lines(LogSearch { request: a.id.clone(), function: "", after: mark, limit: 200 }).get("entries") is .Some(.Arr(lines)) {
+        for i in 0..lines.len() {
+            let x = lines[lines.len() - 1 - i].clone()
+            printed.push(Json.object().with("time", Json.str(x.text("time") ?? "")).with("level", Json.str(x.text("level") ?? "")).with("message", Json.str(x.text("message") ?? "")))
+        }
+    }
+    let out = Json.object()
+    match got {
+        .Ok(v) => { out = out.with("ok", .Bool(true)).with("value", v) },
+        .Err(e) => {
+            std.sync.Shared.with(d) { d => log_failure(e, d.manifest.function(name), caller) }
+            let data: Json = Json.Null
+            if e is .App { data: .Some(x), .. } { data = x.clone() }
+            out = out.with("ok", .Bool(false)).with("failure", Json.str(e.kind())).with("error", Json.str(e.text())).with("data", data)
+        },
+    }
+    std.sync.Shared.release(move d)
+    note_change(me, "function.run", [("function", name), ("requestId", a.id.clone())])
+    json_page(200, out.with("durationMs", Json.int(took.to_i64())).with("requestId", Json.str(a.id)).with("logs", .Arr(printed)))
+}
+
+priv fn log_search(a: Ask) -> LogSearch fails { ApiError } {
+    let level = first_of(a.query, "level")
+    if level != "" && level_rank(level) is .None { return bad_ask("Invalid level.")? }
+    LogSearch { level, function: search_text(a, "function")?, request: search_text(a, "requestId")?, text: search_text(a, "search")?, outcome: search_text(a, "outcome")?, after: number_asked(a, "after")?, before: number_asked(a, "before")?, limit: page_limit(a)? }
+}
+
+// --- jobs and schedules ---
+
+/// Which component the functions and the namespaces of the active deployment belong to.
+pub struct Places { functions: Map<str, str>, spaces: Map<str, str> }
+
+pub fn job_places() -> Places needs { Backend, Loaded } {
+    let out = Places { functions: Map.new(), spaces: Map.new() }
+    out.spaces.insert(ROOT_NAMESPACE.clone(), "")
+    if (active_id() ?? "") == "" { return out }
+    let d = active_deployment() catch { DeployError { .. } => return out }
+    out = std.sync.Shared.with(d) { d =>
+        let all = out.clone()
+        for f in d.manifest.functions { all.functions.insert(f.name.clone(), component_path(d.manifest, f)) }
+        for m in d.manifest.mounts { all.spaces.insert(m.space.clone(), m.path.clone()) }
+        all
+    }
+    std.sync.Shared.release(move d)
+    out
+}
+
+/// A job with the path of its component in place of the namespace, or null when no component of the active deployment fits.
+pub fn place_job(job: Json, p: Places) -> Json {
+    let path = p.functions.lookup(job.text("function") ?? "")
+    if path is .None { path = p.spaces.lookup(job.text("owner") ?? "") }
+    without(job, "owner").with("component", if path is .Some(s) { Json.str(s) } else { Json.Null })
+}
+
+pub fn place_jobs(list: Json) -> Json needs { Backend, Loaded } {
+    let p = job_places()
+    let out: Vec<Json> = []
+    if list.get("items") is .Some(.Arr(items)) { for j in items { out.push(place_job(j, p)) } }
+    list.clone().with("items", .Arr(out))
+}
+
+/// The first minute after `now` in which a schedule is due, or `None` when it never is.
+pub fn next_run(c: Cron, now: i64) -> Option<i64> {
+    let first = now / 60000 + 1
+    // A date falls on the same weekday again after 40 years at most, even 29 February.
+    for i in 0i64..14700 {
+        let day = first / 1440 + i
+        if !has_bit(c.weekdays, ((day + 4) % 7).to_u64()) { continue }
+        let date = std.time.format_date(std.time.civil_from_days(day))
+        if !has_bit(c.months, digits_at(date, 5)) || !has_bit(c.days, digits_at(date, 8)) { continue }
+        let from: i64 = if i == 0 { first % 1440 } else { 0 }
+        for m in from..1440 { if has_bit(c.hours, (m / 60).to_u64()) && has_bit(c.minutes, (m % 60).to_u64()) { return .Some((day * 1440 + m) * 60000) } }
+    }
+    .None
+}
+
+priv fn admin_crons() -> Json needs { Api } fails { ApiError } {
+    if (active_id() ?? db_down()?) == "" { return Json.object().with("crons", .Arr([])) }
+    let d = need_active()?
+    let now = now_ms()
+    let list = std.sync.Shared.with(d) { d =>
+        let list: Vec<Json> = []
+        let written: Map<str, str> = Map.new()
+        for j in member_list(d.manifest.json, "cronJobs") { written.insert(j.text("name") ?? "", j.text("schedule") ?? "") }
+        for c in d.manifest.crons {
+            let next: Json = if next_run(c.schedule, now) is .Some(t) { Json.str(iso_ms(t)) } else { Json.Null }
+            list.push(Json.object().with("name", Json.str(c.name)).with("schedule", Json.str(written.lookup(c.name) ?? "")).with("function", Json.str(c.function)).with("args", c.args.clone()).with("nextRun", next))
+        }
+        list
+    }
+    std.sync.Shared.release(move d)
+    Json.object().with("crons", .Arr(list))
+}
+
+priv fn run_cron(name: str, me: str) -> HttpOut needs { Api } fails { ApiError } {
+    let d = need_active()?
+    let hit: Option<(str, str, str, Json)> = std.sync.Shared.with(d) { d =>
+        for c in d.manifest.crons { if c.name == name { return .Some((d.id.clone(), d.hash.clone(), c.function.clone(), c.args.clone())) } }
+        .None
+    }
+    std.sync.Shared.release(move d)
+    let (deployment, hash, function, args) = hit ?? unknown("Schedule")?
+    let id = add_job(deployment, hash, function, args, CRON_NAMESPACE, now_ms()) ?? db_down()?
+    Signals.job_added()
+    note_change(me, "cron.run", [("cron", name.clone()), ("jobId", id.clone())])
+    json_page(200, Json.object().with("jobId", Json.str(id)))
+}
+
+// --- files ---
+
+priv fn file_totals() -> (i64, i64) needs { sql.Db } fails { ApiError } {
+    let n = sql.scalar<i64>("SELECT count(*) FROM pbvex_files WHERE deleting = 0", []) ?? db_down()?
+    (n, sql.scalar<i64>("SELECT CAST(COALESCE(sum(size), 0) AS BIGINT) FROM pbvex_files WHERE deleting = 0", []) ?? db_down()?)
+}
+
+priv fn admin_files(a: Ask) -> Json needs { Api } fails { ApiError } {
+    let limit = page_limit(a)?
+    let (created, id) = list_start(a)?
+    let search = search_text(a, "search")?
+    let kind = search_text(a, "type")?
+    let rows = sql.query_as<File>("SELECT $FILE_COLUMNS FROM pbvex_files WHERE deleting = 0 AND (created, id) < (?1, ?2) AND (?3 = '' OR id = ?3 OR LOWER(name) LIKE ?4 ESCAPE '\\') AND LOWER(content_type) LIKE ?5 ESCAPE '\\' ORDER BY created DESC, id DESC LIMIT ?6",
+        [sql.text(created), sql.text(id), sql.text(search), sql.text("%${like_part(search)}%"), sql.text("${like_part(kind)}%"), sql.int(limit.to_i64() + 1)]) ?? db_down()?
+    let list: Vec<Json> = []
+    let next: Json = Json.Null
+    for i in 0..std.num.min(rows.len(), limit) {
+        list.push(rows[i].describe().with("createdAt", stamp_or_null(rows[i].created)))
+        if i + 1 == limit && rows.len() > limit { next = list_cursor(rows[i].created, rows[i].id) }
+    }
+    let (total, bytes) = file_totals()?
+    Json.object().with("files", .Arr(list)).with("nextCursor", next).with("total", Json.int(total)).with("totalBytes", Json.int(bytes))
+}
+
+/// A link of this server without its origin, because the dashboard can be open under another one.
+priv fn path_only(url: str) -> str needs { Site } {
+    let origin = link_origin(Site.settings())
+    if url.starts_with(origin) { url[origin.len()..url.len()].clone() } else { url.clone() }
+}
+
+priv fn admin_link(id: str) -> Json needs { Api } fails { ApiError } {
+    let url = (file_url(id, "capability", "") ?? db_down()?) ?? unknown("File")?
+    let query = url[std.num.min((url.find("?") ?? url.len()) + 1, url.len())..url.len()].clone()
+    let ends = std.num.parse_i64(first_of(parse_query(query), "exp")) ?? 0
+    Json.object().with("path", Json.str(path_only(url))).with("url", Json.str(url)).with("expiresAt", Json.str(iso_ms(ends * 1000)))
+}
+
+priv fn admin_upload(me: str) -> HttpOut needs { Api } fails { ApiError } {
+    let url = upload_url("pocketbase:$ADMINS_ID:$me", Json.Null) ?? db_down()?
+    note_change(me, "file.upload", [])
+    json_page(200, Json.object().with("path", Json.str(path_only(url))))
+}
+
+priv fn remove_file(id: str, me: str) -> HttpOut needs { Api } fails { ApiError } {
+    if (find_file(id) ?? db_down()?) is .None { return unknown("File")? }
+    delete_file(id) catch { Invalid { message } => fail if message == "storage file not found" { ApiError { status: 404, code: "not_found", message: "File not found." } } else { ApiError { status: 500, code: "internal", message: "Internal server error." } } }
+    // What fails here is tried again at the next cleanup.
+    let _ = clean_files(false) ?? false
+    Signals.changed()
+    note_change(me, "file.delete", [("file", id.clone())])
+    empty_page(204)
+}
+
+// --- accounts ---
+
+/// The kinds of messages about accounts, and where a group keeps its own text for them.
+priv const TEMPLATES: [(str, str); 3] = [("verification", "verificationTemplate"), ("passwordReset", "resetPasswordTemplate"), ("emailChange", "confirmEmailChangeTemplate")]
+priv const MAX_SUBJECT: u64 = 255
+priv const MAX_TEMPLATE: u64 = 131072
+
+/// The texts in use. `custom` says that they aren't the server's own.
+priv fn templates_of(g: Group) -> Json {
+    let out = Json.object()
+    for (kind, option) in TEMPLATES {
+        let (subject, body) = default_template(kind)
+        let own = g.option(option)
+        let (s, b) = (own.text("subject") ?? "", own.text("body") ?? "")
+        out.set(kind, Json.object().with("subject", Json.str(if s != "" { s } else { subject })).with("body", Json.str(if b != "" { b } else { body })).with("custom", .Bool(s != "" || b != "")))
+    }
+    out
+}
+
+priv fn describe_group(g: Group, accounts: i64) -> Json {
+    let fields: Vec<Json> = []
+    if g.fields is .Arr(list) { for f in list { fields.push(Json.object().with("name", Json.str(f.text("name") ?? "")).with("type", Json.str(f.text("type") ?? "text")).with("required", .Bool(f.get("required") is .Some(.Bool(true))))) } }
+    let providers: Vec<Json> = []
+    let oauth = g.option("oauth2")
+    if enabled(oauth) { for p in member_list(oauth, "providers") { providers.push(Json.str(p.text("name") ?? "")) } }
+    Json.object().with("id", Json.str(g.id)).with("name", Json.str(g.name)).with("admins", .Bool(g.id == ADMINS_ID)).with("accounts", Json.int(accounts)).with("fields", .Arr(fields))
+        .with("signIn", Json.object().with("password", .Bool(enabled(g.option("passwordAuth")))).with("otp", .Bool(enabled(g.option("otp")))).with("mfa", .Bool(enabled(g.option("mfa")))).with("oauth2", .Arr(providers)))
+        .with("templates", templates_of(g)).with("settings", settings_of(g))
+}
+
+@derive(sql.Row)
+priv struct Name { name: str }
+
+priv fn count_accounts(g: str) -> i64 needs { sql.Db } fails { ApiError } { sql.scalar<i64>("SELECT count(*) FROM pbvex_accounts WHERE grp = ?1", [sql.text(g)]) ?? db_down()? }
+
+priv fn admin_groups() -> Json needs { sql.Db } fails { ApiError } {
+    let list: Vec<Json> = []
+    for n in sql.query_as<Name>("SELECT name FROM pbvex_groups ORDER BY name", []) ?? db_down()? {
+        if (find_group(n.name) ?? db_down()?) is .Some(g) { list.push(describe_group(g, count_accounts(g.id)?)) }
+    }
+    Json.object().with("groups", .Arr(list))
+}
+
+/// Checks the text of one kind of message: `null` or `{subject, body}`, where one that is left out stays as it is and null is the server's own.
+priv fn read_template(kind: str, now: Json, given: Json) -> Json fails { ApiError } {
+    if given is .Null { return Json.object() }
+    let .Obj(members) = given else { return bad_ask("templates.$kind must be an object or null.")? }
+    let out = now.clone()
+    for m in members {
+        if m.key != "subject" && m.key != "body" { return bad_ask("Unknown member \"${cut_text(m.key, 64)}\" in templates.$kind.")? }
+        let text: str = match m.value { .Null => "", .Str(s) => s.clone(), _ => bad_ask("templates.$kind.${m.key} must be text or null.")? }
+        if m.value is .Str(_) {
+            if text.trim() == "" { return bad_ask("templates.$kind.${m.key} can't be empty. Send null for the default.")? }
+            if m.key == "subject" {
+                if text.len() > MAX_SUBJECT { return bad_ask("templates.$kind.subject can have at most $MAX_SUBJECT bytes.")? }
+                // A line break would let the rest of the subject pass for headers of the message.
+                for c in text.chars() { if c < 32 || (c >= 127 && c < 160) || c == 0x2028 || c == 0x2029 { return bad_ask("templates.$kind.subject can't have line breaks or control characters.")? } }
+            } else {
+                if text.len() > MAX_TEMPLATE { return bad_ask("templates.$kind.body can have at most $MAX_TEMPLATE bytes.")? }
+                if text.contains("\0") { return bad_ask("templates.$kind.body can't have NUL characters.")? }
+                if !text.contains("{TOKEN}") { return bad_ask("templates.$kind.body must contain {TOKEN}, or nobody could follow its link.")? }
+            }
+        }
+        out.set(m.key, Json.str(text))
+    }
+    out
+}
+
+priv fn change_group(a: Ask, name: str, me: str) -> Json needs { Api } fails { ApiError } {
+    let seen: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let tries: u64 = 0
+    loop {
+        match try change_group_once(a, name, me, seen) {
+            .Ok(out) => { return out.clone() },
+            .Err(e) => { if !try_again(seen, mut tries) { fail e } },
+        }
+    }
+}
+
+priv fn change_group_once(a: Ask, name: str, me: str, seen: std.sync.Atomic<bool>) -> Json needs { Api } fails { ApiError } {
+    let b = admin_body(a, ["templates", "settings"])?
+    let settings: Option<Json> = if b.get("settings") is .Some(s) { .Some(s.to_owned()) } else { .None }
+    if b.get("templates") is .None && settings is .None { return bad_ask("Nothing to change: send \"templates\" or \"settings\".")? }
+    let texts = if b.get("templates") is .Some(t) { t.to_owned() } else { Json.object() }
+    let .Obj(given) = texts else { return bad_ask("\"templates\" must be an object.")? }
+    let mail = Site.settings().smtp is .Some(_)
+    for m in given {
+        let known = false
+        for (kind, _) in TEMPLATES { if kind == m.key { known = true } }
+        if !known { return bad_ask("Unknown member \"${cut_text(m.key, 64)}\" in templates.")? }
+    }
+    let changed: Group = try {
+        sql.tx_with(write_mode()) { mut t => provide { NoteConflicts(seen) } { provide { sql.InTx(t.id()) } {
+            let g = find_group(name)? ?? unknown("Group")?
+            for (kind, option) in TEMPLATES { for m in given { if m.key == kind { g.options.set(option, read_template(kind, g.option(option), m.value)?) } } }
+            if settings is .Some(s) { change_settings(mut g, s, mail)? }
+            save_group(g)?
+            g
+        } } }?
+    } catch { ApiError { status, code, message, .. } => reject(status, code, message)?, sql.Error.Busy => { seen.store(true, .Release); db_down()? }, _ => db_down()? }
+    if given.len() > 0 { note_change(me, "group.templates", [("group", changed.name.clone())]) }
+    if settings is .Some(_) { note_change(me, "group.settings", [("group", changed.name.clone())]) }
+    describe_group(changed, count_accounts(changed.id)?)
+}
+
+priv fn admin_accounts(a: Ask) -> Json needs { sql.Db } fails { ApiError } {
+    let limit = page_limit(a)?
+    let (created, id) = list_start(a)?
+    let search = search_text(a, "search")?
+    let g = (find_group(search_text(a, "group")?) ?? db_down()?) ?? unknown("Group")?
+    let rows = sql.query_as<Account>("SELECT $ACCOUNT_COLUMNS FROM pbvex_accounts WHERE grp = ?1 AND (created, id) < (?2, ?3) AND (?4 = '' OR id = ?4 OR LOWER(email) LIKE ?5 ESCAPE '\\') ORDER BY created DESC, id DESC LIMIT ?6",
+        [sql.text(g.id), sql.text(created), sql.text(id), sql.text(search), sql.text("%${like_part(search)}%"), sql.int(limit.to_i64() + 1)]) ?? db_down()?
+    let list: Vec<Json> = []
+    let next: Json = Json.Null
+    for i in 0..std.num.min(rows.len(), limit) {
+        list.push(rows[i].describe(g, true, true))
+        if i + 1 == limit && rows.len() > limit { next = list_cursor(rows[i].created, rows[i].id) }
+    }
+    Json.object().with("accounts", .Arr(list)).with("nextCursor", next).with("total", Json.int(count_accounts(g.id)?))
+}
+
+priv fn sign_out(group: str, id: str, me: str) -> HttpOut needs { Api } fails { ApiError } {
+    let g = (find_group(group) ?? db_down()?) ?? unknown("Group")?
+    let fresh = random_hex(25) ?? db_down()?
+    let n = sql.exec("UPDATE pbvex_accounts SET token_key = ?3, updated = ?4 WHERE grp = ?1 AND id = ?2", [sql.text(g.id), sql.text(id), sql.text(fresh), sql.text(stamp(now_ms()))]) ?? db_down()?
+    if n == 0 { return unknown("Account")? }
+    Live.sign_out("${g.id}/$id")
+    note_change(me, "account.sign-out", [("group", g.name.clone()), ("account", id.clone())])
+    empty_page(204)
+}
+
+// --- settings ---
+
+priv fn admin_settings(o: WebOptions) -> Json needs { Api } fails { ApiError } {
+    let s = Site.settings()
+    let limits: Json = Json.Null
+    let mounts: Vec<Mount> = []
+    if (active_id() ?? db_down()?) != "" {
+        let d = need_active()?
+        let (l, m) = std.sync.Shared.with(d) { d => (d.manifest.limits, d.manifest.mounts.clone()) }
+        std.sync.Shared.release(move d)
+        mounts = m
+        limits = Json.object().with("uploadBytes", Json.int(l.upload_bytes.to_i64())).with("argsBytes", Json.int(l.args_bytes.to_i64())).with("returnBytes", Json.int(l.return_bytes.to_i64())).with("timeoutMs", Json.int(l.timeout_ms.to_i64()))
+    }
+    let variables: Vec<Json> = []
+    for m in mounts {
+        let .Obj(bindings) = m.env else { continue }
+        for b in bindings {
+            if b.value.text("type") != .Some("envVar") { continue }
+            let name = b.value.text("name") ?? ""
+            let there = Vars.lookup(name) ?? .None
+            variables.push(Json.object().with("name", Json.str(name)).with("component", Json.str(m.path)).with("set", .Bool(there is .Some(_))))
+        }
+    }
+    let mail = Json.object().with("configured", .Bool(s.smtp is .Some(_)))
+    if s.smtp is .Some(m) {
+        mail = mail.with("host", Json.str(m.host)).with("port", Json.int(m.port.to_i64())).with("tls", .Bool(m.tls)).with("username", .Bool(m.username != "")).with("password", .Bool(m.password != ""))
+    } else { mail = mail.with("host", Json.Null).with("port", Json.Null).with("tls", .Bool(false)).with("username", .Bool(false)).with("password", .Bool(false)) }
+    Json.object().with("appUrl", Json.str(s.app_url)).with("listen", Json.str(o.about.listen)).with("dev", .Bool(s.dev))
+        .with("functions", Json.object().with("timeoutMs", Json.int(s.timeout_ms.to_i64())))
+        .with("storage", Json.object().with("backend", Json.str(if o.about.bucket == "" { "disk" } else { "s3" })).with("bucket", text_or_null(o.about.bucket)).with("endpoint", text_or_null(o.about.endpoint)).with("basePath", Json.str(s.storage_path)).with("baseUrl", Json.str(s.storage_url))
+            .with("maxFileBytes", Json.int(s.max_file_bytes.to_i64())).with("maxFiles", Json.int(s.max_files.to_i64())).with("tokenMaxBytes", Json.int(s.token_max_bytes.to_i64())).with("allowedTypes", list_of(s.allowed_types))
+            .with("uploadTtlMs", Json.int(s.upload_ttl_ms)).with("urlTtlMs", Json.int(s.url_ttl_ms)).with("publicCacheMs", Json.int(s.public_cache_s.to_i64() * 1000)))
+        .with("mail", mail.with("senderName", Json.str(s.sender_name)).with("senderAddress", Json.str(s.sender_address)).with("appName", Json.str(s.app_name)))
+        .with("pages", Json.object().with("publicDir", Json.str(o.public_dir)).with("indexFallback", .Bool(o.index_fallback)))
+        .with("devDeployToken", .Bool(o.dev_token != "")).with("limits", limits).with("variables", .Arr(variables))
+}

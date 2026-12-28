@@ -2,7 +2,18 @@ import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { JSONValue, TableDescriptor } from '@pbvex/protocol';
-import { migrationSlug } from './pocketbaseScaffold.js';
+
+export function migrationSlug(name: string): string {
+  const slug = name
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[^A-Za-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase();
+  if (slug.length === 0) throw new Error('Migration name must contain at least one letter or number');
+  if (slug.length > 100) throw new Error('Migration name must be at most 100 characters after normalization');
+  return slug;
+}
 
 export interface SchemaMigrationScaffoldOptions {
   rootDir: string;

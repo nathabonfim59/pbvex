@@ -1,0 +1,606 @@
+/// Running the functions of a deployment.
+namespace pbvex
+
+/// A deployment that is ready to run.
+pub struct Deployment {
+    pub id: str
+    /// SHA-256 of its bundle.
+    pub hash: str
+    pub manifest: Manifest
+    pub program: Program
+}
+
+/// Why a function has no result.
+pub enum CallError {
+    /// The function threw an `ApplicationError`. `data` is `None` when it has none.
+    App { category: str, data: Option<Json> },
+    NotFound,
+    ArgsTooLarge,
+    ReturnTooLarge,
+    Timeout,
+    /// The job that ran the function was cancelled.
+    Canceled,
+    /// The operator's policy didn't allow the function to run.
+    Denied,
+    /// Anything else. The message is for logs and for callers inside the server.
+    Failed { message: str },
+}
+
+/// The kind of failure, for logs and jobs. It never holds values of the application.
+pub fn CallError.kind(e: CallError) -> str {
+    match e {
+        .App { .. } => "application_error", .NotFound => "not_found", .ArgsTooLarge => "argument_limit", .ReturnTooLarge => "return_limit",
+        .Timeout => "timeout", .Canceled => "canceled", .Denied => "execution_admission", .Failed { .. } => "handler_execution",
+    }
+}
+
+pub fn CallError.text(e: CallError) -> str {
+    match e {
+        .App { category, .. } => "application error: $category", .NotFound => "function not found", .ArgsTooLarge => "function arguments exceeds configured limit",
+        .ReturnTooLarge => "function return value exceeds configured limit", .Timeout => "context deadline exceeded", .Canceled => "context canceled",
+        .Denied => "execution admission unavailable or denied", .Failed { message } => message.clone(),
+    }
+}
+
+/// Who calls a function, and what for.
+pub struct Caller {
+    /// What `ctx.auth.getUserIdentity()` gives, or `Null`.
+    pub identity: Json = Json.Null
+    pub request_id: str = ""
+    /// `rpc`, `realtime`, `scheduler`, `cron`, `http_action` or `admin`.
+    pub origin: str = "rpc"
+    /// The job being run and its lease. A mutation then records the job's result with its own writes.
+    pub job: Option<(str, str)> = .None
+    /// The run that makes the call, and the first of its chain.
+    pub parent: str = ""
+    pub root: str = ""
+    /// The account, and the `seal_of` it when its token was checked. Streams use them to see when it no longer holds.
+    pub group: str = ""
+    pub account: str = ""
+    pub seal: str = ""
+    /// When the token ends, in milliseconds.
+    pub until: i64 = 0
+}
+
+pub fn Caller.token(c: Caller) -> str { c.identity.text("tokenIdentifier") ?? "" }
+
+pub struct HttpIn {
+    pub method: str
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+pub struct HttpOut {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// One run of a bundle.
+pub struct Run {
+    pub id: str
+    /// The first run of a chain of nested calls, and the one that made this call. Empty for the first.
+    pub root: str
+    pub parent: str
+    pub deployment: str
+    pub function: str
+    pub space: str
+    pub kind: str
+    pub origin: str
+    /// The request that it belongs to, for logs.
+    pub request: str = ""
+}
+
+/// Leave to run something.
+pub struct Pass { pub reservation: str, pub version: str }
+
+/// Decides whether something may run, and hears how each run went.
+pub shareable service Gate {
+    fn enter(run: Run) -> Option<Pass>
+    fn leave(run: Run, pass: Pass, elapsed_ns: u64, failure: str)
+    /// Reports again what could not be reported before.
+    fn settle()
+}
+
+pub layer OpenGate: Gate {
+    fn enter(_run: Run) -> Option<Pass> { .Some(Pass { reservation: "", version: "" }) }
+    fn leave(_run: Run, _pass: Pass, _elapsed_ns: u64, _failure: str) {}
+    fn settle() {}
+}
+
+pub shareable service Logs { fn write(level: str, message: str, fields: Json) }
+
+pub layer NoLogs: Logs { fn write(_level: str, _message: str, _fields: Json) {} }
+
+/// Everything that running a function needs.
+pub bundle Backend = { Engines, std.sys.Process, sql.Db, Blobs, Site, Signals, Vars, Mailer, http.Client, Gate, Logs, std.sys.Clock, std.sys.Random }
+
+priv const MAX_NESTED_DEPTH: u64 = 8
+priv const MAX_NESTED_CALLS: u64 = 64
+
+/// One running function.
+priv struct Frame {
+    scope: Scope
+    function: Function
+    caller: Caller
+    /// The transaction that its database calls belong to.
+    tx: Option<u64>
+    depth: u64
+    /// When it must end, on the monotonic clock.
+    deadline: u64
+    /// What the `begin` call returns.
+    begin: Json
+    body: Vec<u8>
+    /// The id of this run, and of the first one in its chain of calls.
+    id: str
+    root: str
+    parent: str
+}
+
+/// Compiles a bundle, with the code that connects it to the server around it, and runs its top level.
+/// Every call starts from a copy of what that leaves, so calls don't see each other's changes.
+pub fn load_bundle(code: str) -> Program needs { Backend } fails { Invalid } {
+    let text = "$PRELUDE_JS\n$code\n;__pbvexRun"
+    let f = bare_frame(Json.Null) ?? bad("no randomness")?
+    let run = bare_info(f, "bundle.load", "bundle_load")
+    let pass = Gate.enter(run) ?? bad("the bundle may not run now")?
+    let start = std.sys.Clock.now()
+    let out = provide { NoHost(f) } { load_program(sha256_hex(std.bytes.of_str(text)), text, Site.settings().timeout_ms) }
+    let took = std.sys.Clock.now() - start
+    match out {
+        .Ok(p) => { Gate.leave(run, pass, took, ""); p },
+        .Err(e) => {
+            Gate.leave(run, pass, took, if e.kind == "TimeoutExceeded" { "timeout" } else { "handler_execution" })
+            fail Invalid { message: if e.kind == "CompileError" { "invalid bundle: ${e.message}" } else { "failed to load bundle: ${e.message}" } }
+        },
+    }
+}
+
+/// The descriptors that a bundle registers, as `{functions, migrations}`.
+pub fn registrations(program: Program) -> Json needs { Backend } fails { CallError } { bare_run(program, "bundle.load", "bundle_load", Json.object().with("mode", Json.str("verify")))? }
+
+/// Runs one direction of a migration on one document, and returns the new document.
+pub fn migrate_document(program: Program, id: str, direction: str, document: Json, time: i64) -> Json needs { Backend } fails { CallError } {
+    let begin = Json.object().with("mode", Json.str("migrate")).with("migration", Json.str(id)).with("direction", Json.str(direction)).with("document", document.clone()).with("time", Json.int(time))
+    (bare_run(program, "migration.application", "migration", begin)?.get("value") ?? fail CallError.Failed { message: "migration output must be an object" }).to_owned()
+}
+
+/// The frame and the report of a run that isn't a function call and has no database.
+priv fn bare_frame(begin: Json) -> Frame needs { Site, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let scope = Scope { deployment: "", space: ROOT_NAMESPACE, schema: Json.object(), keys: KeyRing { legacy_space: "", cursor_key: 0, cursor: [], cursor_previous: [], id_key: 0, id: [], id_legacy: [] }, writable: false, function: "", args: Json.Null, max_bytes: 0 }
+    Frame { scope, function: Function { name: "", kind: "", public: false, module: "", export: "", args: .None, returns: .None, route: .None }, caller: Caller {}, tx: .None, depth: 0, deadline: std.sys.Clock.now() + Site.settings().timeout_ms * 1000000, begin: begin.clone(), body: [], id: random_hex(16)?, root: "", parent: "" }
+}
+
+priv fn bare_info(f: Frame, kind: str, origin: str) -> Run { Run { id: f.id.clone(), root: "", parent: "", deployment: "", function: "bundle", space: "root", kind: kind.clone(), origin: origin.clone() } }
+
+priv fn bare_run(program: Program, kind: str, origin: str, begin: Json) -> Json needs { Backend } fails { CallError } {
+    let f = bare_frame(begin) ?? fail CallError.Failed { message: "no randomness" }
+    let run = bare_info(f, kind, origin)
+    let pass = Gate.enter(run) ?? fail CallError.Denied
+    let start = std.sys.Clock.now()
+    let out: Result<Json, CallError> = try { outcome(provide { NoHost(f) } { engine(program, f.deadline)? })? }
+    settle(run, pass, start, move out)?
+}
+
+priv fn drop_reply(move m: std.sync.Mutex<Vec<u8>>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+/// Calls a query, mutation or action with wire arguments, and returns its wire result.
+pub fn call_function(d: Deployment, keys: KeyRing, name: str, args: Json, caller: Caller) -> Json needs { Backend } fails { CallError } {
+    let f = d.manifest.function(name) ?? fail CallError.NotFound
+    let limit = std.num.min(d.manifest.limits.timeout_ms, Site.settings().timeout_ms)
+    let work = std.sync.Atomic.new<u64>(0)
+    invoke(d, keys, f, args, caller, .None, 0, std.sys.Clock.now() + limit * 1000000, work)?
+}
+
+/// Calls an HTTP action.
+pub fn call_http(d: Deployment, keys: KeyRing, name: str, request: HttpIn, caller: Caller) -> HttpOut needs { Backend } fails { CallError } {
+    let f = d.manifest.function(name) ?? fail CallError.NotFound
+    let limit = std.num.min(d.manifest.limits.timeout_ms, Site.settings().timeout_ms)
+    if request.body.len() > d.manifest.limits.args_bytes { fail CallError.Failed { message: "httpAction request body exceeds configured limit" } }
+    let headers: Vec<Json> = []
+    for (k, v) in request.headers { headers.push(.Arr([Json.str(k), Json.str(v)])) }
+    let frame = prepare(d, keys, f, Json.Null, caller, .None, 0, std.sys.Clock.now() + limit * 1000000)?
+    frame.begin.set("http", Json.object().with("method", Json.str(request.method)).with("url", Json.str(request.url)).with("headers", .Arr(headers)))
+    frame.body = request.body.clone()
+    let work = std.sync.Atomic.new<u64>(0)
+    let reply: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new([])
+    defer drop_reply(move reply)
+    let none: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let conflict: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let out = execute(d, frame, work, reply, none, conflict)?
+    let body = reply.with { mut b => std.mem.take(mut b) }
+    if body.len() > d.manifest.limits.return_bytes { fail CallError.Failed { message: "httpAction response body exceeds configured limit" } }
+    let list: Vec<(str, str)> = []
+    if out.get("headers") is .Some(.Arr(pairs)) {
+        for p in pairs { if p is .Arr(kv) { if kv.len() == 2 { if kv[0] is .Str(k) { if kv[1] is .Str(v) { list.push((k.clone(), v.clone())) } } } } }
+    }
+    HttpOut { status: (out.num("status") ?? 500.0).to_u16(), headers: list, body }
+}
+
+/// Checks arguments and gathers what a function gets to see.
+priv fn prepare(d: Deployment, keys: KeyRing, f: Function, args: Json, caller: Caller, tx: Option<u64>, depth: u64, deadline: u64) -> Frame needs { Vars, std.sys.Random } fails { CallError } {
+    let limits = d.manifest.limits
+    let scope = Scope { deployment: d.id.clone(), space: ROOT_NAMESPACE, schema: d.manifest.schema.clone(), keys: keys.clone(), writable: f.kind == "mutation", function: f.name.clone(), args: args.clone(), max_bytes: limits.return_bytes }
+    let mount = d.manifest.mount_of(f.module)
+    if mount is .Some(m) {
+        scope.space = m.space.clone()
+        scope.schema = m.schema.clone()
+    }
+    let begin = Json.object().with("mode", Json.str("call")).with("name", Json.str(f.name)).with("type", Json.str(f.kind)).with("identity", caller.identity.clone())
+    let checked = args.clone()
+    provide { ScopeIds(scope) } {
+        // An HTTP action gets a request, and no arguments.
+        if f.kind == "httpAction" {}
+        else if f.args is .Some(validator) { checked = normalize_value(validator, args) catch { Invalid { message } => fail CallError.Failed { message: "invalid function arguments: $message" } } }
+        else if !wire_ok(args) { fail CallError.Failed { message: "invalid function arguments" } }
+        if checked.canonical().len() > limits.args_bytes { fail CallError.ArgsTooLarge }
+        if mount is .Some(m) {
+            let c = Json.object()
+            let given = component_args(m) catch { Invalid { message } => fail CallError.Failed { message: message.clone() } }
+            if given is .Some(a) { c.set("args", a.clone()) }
+            c.set("env", component_env(m) catch { Invalid { message } => fail CallError.Failed { message: message.clone() } })
+            begin.set("component", c)
+        }
+    }
+    begin.set("args", checked.clone())
+    scope.args = checked
+    Frame { scope, function: f.clone(), caller: caller.clone(), tx, depth, deadline, begin, body: [], id: random_hex(16) ?? fail CallError.Failed { message: "no randomness" }, root: caller.root.clone(), parent: caller.parent.clone() }
+}
+
+/// Runs a function. A mutation gets a transaction, unless it is already inside one.
+priv fn invoke(d: Deployment, keys: KeyRing, f: Function, args: Json, caller: Caller, tx: Option<u64>, depth: u64, deadline: u64, work: std.sync.Atomic<u64>) -> Json needs { Backend } fails { CallError } {
+    let reply: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new([])
+    defer drop_reply(move reply)
+    let conflict: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let snapshot: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    defer end_snapshot(snapshot)
+    if f.kind != "mutation" || !(tx is .None) {
+        let frame = prepare(d, keys, f, args, caller, tx, depth, deadline)?
+        return finish(d, frame, execute(d, frame, work, reply, snapshot, conflict)?)?
+    }
+    let tries: u64 = 0
+    let result = loop {
+        let frame = prepare(d, keys, f, args, caller, tx, depth, deadline)?
+        let out: Result<Json, CallError> = try mutate(d, frame, work, reply, conflict)
+        match out {
+            .Ok(v) => { break v },
+            .Err(e) => {
+                // The function may have caught the refusal and gone on, so its own error means nothing then.
+                if std.sys.Clock.now() < deadline && try_again(conflict, mut tries) { continue }
+                fail e
+            },
+        }
+    }
+    Signals.changed()
+    result
+}
+
+/// One try at a mutation, in a transaction of its own.
+priv fn mutate(d: Deployment, frame: Frame, work: std.sync.Atomic<u64>, reply: std.sync.Mutex<Vec<u8>>, conflict: std.sync.Atomic<bool>) -> Json needs { Backend } fails { CallError } {
+    let no_snapshot: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    try {
+        sql.tx_with(write_mode()) { mut t =>
+            let f = frame.clone()
+            f.tx = .Some(t.id())
+            let value = finish(d, f, execute(d, f, work, reply, no_snapshot, conflict)?)?
+            if std.sys.Clock.now() >= f.deadline { fail CallError.Timeout }
+            if f.depth == 0 { if f.caller.job is .Some((id, lease)) {
+                // The job is over exactly when its writes are committed.
+                let done = provide { sql.InTx(t.id()) } { complete_job(id, lease, value)? }
+                if !done { fail CallError.Canceled }
+            } }
+            value
+        }?
+    } catch {
+        sql.Error.Busy => {
+            conflict.store(true, .Release)
+            fail CallError.Failed { message: "database is busy" }
+        },
+        sql.Error.Timeout => fail CallError.Failed { message: "database is busy" },
+        CallError.App { category, data } => fail CallError.App { category: category.clone(), data: data.clone() },
+        CallError.NotFound => fail CallError.NotFound,
+        CallError.ArgsTooLarge => fail CallError.ArgsTooLarge,
+        CallError.ReturnTooLarge => fail CallError.ReturnTooLarge,
+        CallError.Timeout => fail CallError.Timeout,
+        CallError.Canceled => fail CallError.Canceled,
+        CallError.Denied => fail CallError.Denied,
+        CallError.Failed { message } => fail CallError.Failed { message: message.clone() },
+        _ => fail CallError.Failed { message: "database unavailable" },
+    }
+}
+
+/// Checks what a function returned.
+priv fn finish(d: Deployment, f: Frame, out: Json) -> Json fails { CallError } {
+    let value: Json = Json.Null
+    if out.get("value") is .Some(v) { value = v.to_owned() }
+    provide { ScopeIds(f.scope) } {
+        if f.function.returns is .Some(validator) { value = normalize_value(validator, value) catch { Invalid { message } => fail CallError.Failed { message: "invalid function return value: $message" } } }
+        else if !wire_ok(value) { fail CallError.Failed { message: "invalid function return value" } }
+    }
+    if value.canonical().len() > d.manifest.limits.return_bytes { fail CallError.ReturnTooLarge }
+    value
+}
+
+/// Runs the bundle for a prepared function and returns what the prelude reports.
+priv fn execute(d: Deployment, f: Frame, work: std.sync.Atomic<u64>, reply: std.sync.Mutex<Vec<u8>>, snapshot: std.sync.Atomic<u64>, conflict: std.sync.Atomic<bool>) -> Json needs { Backend } fails { CallError } {
+    let run = Run { id: f.id.clone(), root: f.root.clone(), parent: f.parent.clone(), deployment: d.id.clone(), function: f.function.name.clone(), space: std.text.show(f.scope.space), kind: f.function.kind.clone(), origin: f.caller.origin.clone(), request: f.caller.request_id.clone() }
+    let pass = Gate.enter(run) ?? fail CallError.Denied
+    let start = std.sys.Clock.now()
+    let out: Result<Json, CallError> = try { outcome(provide { FunctionHost(d, f, work, reply, snapshot, conflict) } { engine(d.program, f.deadline)? })? }
+    settle(run, pass, start, move out)?
+}
+
+/// Tells the gate how a run went, and passes its result on.
+priv fn settle(run: Run, pass: Pass, start: u64, move out: Result<Json, CallError>) -> Json needs { Gate, std.sys.Clock } fails { CallError } {
+    let took = std.sys.Clock.now() - start
+    match out {
+        .Ok(j) => { Gate.leave(run, pass, took, ""); return j },
+        .Err(e) => { Gate.leave(run, pass, took, e.kind()); fail e },
+    }
+}
+
+priv fn engine(program: Program, deadline: u64) -> str needs { Engines, std.sys.Process, ps.Host, std.sys.Clock, Logs } fails { CallError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail CallError.Timeout }
+    match run_program(program, (deadline - now) / 1000000 + 1) {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e.kind == "TimeoutExceeded" || std.sys.Clock.now() >= deadline { fail CallError.Timeout }
+            fail CallError.Failed { message: if e.kind == "EngineFault" || e.kind == "NotFinished" { e.message } else { "failed to load bundle: ${e.message}" } }
+        },
+    }
+}
+
+priv fn outcome(raw: str) -> Json fails { CallError } {
+    let j = Json.parse(raw) catch { Invalid { .. } => fail CallError.Failed { message: "invalid function return value" } }
+    if j.get("app") is .Some(app) {
+        let data: Option<Json> = .None
+        if app.get("hasData") is .Some(.Bool(true)) { if app.get("data") is .Some(v) { data = .Some(v.to_owned()) } }
+        fail CallError.App { category: app.text("category") ?? "", data }
+    }
+    if j.text("error") is .Some(message) { fail CallError.Failed { message } }
+    j
+}
+
+// --- answering calls from JavaScript ---
+
+priv fn throw(message: str) -> ps.Return { .Throw { value: .Error { name: "TypeError", message: message.clone(), stack: "" } } }
+priv fn text_back(s: str) -> ps.Return { .Value { value: .Str { value: s.clone(), utf16: [] } } }
+priv fn bytes_back(b: Vec<u8>) -> ps.Return { .Value { value: .Bytes { data: b.clone() } } }
+
+/// What the prelude passes as the second argument.
+priv enum Payload { Text { s: str }, Bytes { b: Vec<u8> } }
+
+priv fn payload_of(args: Vec<ps.Value>) -> (str, Payload) {
+    let op: str = if args.len() > 0 { match args[0] { .Str { value, .. } => value.clone(), _ => "" } } else { "" }
+    let p: Payload = if args.len() > 1 { match args[1] { .Str { value, .. } => .Text { s: value.clone() }, .Bytes { data } => .Bytes { b: data.clone() }, _ => .Text { s: "null" } } } else { .Text { s: "null" } }
+    (op, p)
+}
+
+/// Serves the calls that need no database: conversions, the clock and the start of the run.
+priv fn basic_call(f: Frame, op: str, p: Payload) -> Option<ps.Return> needs { Logs, std.sys.Clock } {
+    match op {
+        "b64" => { if p is .Bytes { b } { return .Some(text_back(std.enc.base64_str(b, .Standard))) } },
+        "unb64" => { if p is .Text { s } { if b64_decode(s) is .Some(b) { return .Some(bytes_back(b)) } } },
+        "begin" => { return .Some(text_back(f.begin.encode())) },
+        "httpBody" => { return .Some(bytes_back(f.body)) },
+        "sleep" => {
+            let ms: f64 = if p is .Text { s } { std.num.parse_f64(s) ?? 0.0 } else { 0.0 }
+            let left = f.deadline.to_i64() - std.sys.Clock.now().to_i64()
+            if !(ms >= 0.0) || ms * 1000000.0 >= left.to_f64() {
+                std.sys.Clock.sleep(std.time.Duration { ns: std.num.max(left, 0) })
+                return .Some(.Interrupt)
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1000000.0).to_i64() })
+            return .Some(text_back(""))
+        },
+        "console" => {
+            if p is .Text { s } {
+                if (Json.parse(s) ?? Json.Null) is .Arr(items) {
+                    if items.len() == 2 { if items[0] is .Str(level) { if items[1] is .Str(message) { Logs.write(level, message, Json.object().with("function", Json.str(f.function.name)).with("requestId", Json.str(f.caller.request_id))) } } }
+                }
+            }
+            return .Some(text_back(""))
+        },
+        _ => { return .None },
+    }
+    .Some(throw("invalid value"))
+}
+
+/// Serves a bundle that is only being inspected, or that migrates a document.
+priv layer NoHost(f: Frame): ps.Host needs { Logs, std.sys.Clock } {
+    fn call(_name: str, args: Vec<ps.Value>) -> ps.Return {
+        if hashing_call(args) is .Some(r) { return r }
+        let (op, p) = payload_of(args)
+        basic_call(f, op, p) ?? throw("this is not available here")
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved { .Missing { failure: ps.failure("NotFound", "none") } }
+    fn module(_name: str) -> ps.ModuleSource { .Missing { failure: ps.failure("ModuleNotFound", "none") } }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
+}
+
+/// Queries read from one snapshot, and mutations from their transaction. The layers for that are here and not
+/// around the whole run, because runs can start others, and each would get a longer list of layers.
+priv layer FunctionHost(d: Deployment, f: Frame, work: std.sync.Atomic<u64>, reply: std.sync.Mutex<Vec<u8>>, snapshot: std.sync.Atomic<u64>, conflict: std.sync.Atomic<bool>): ps.Host needs { Backend } {
+    fn call(_name: str, args: Vec<ps.Value>) -> ps.Return {
+        if std.sys.Clock.now() >= f.deadline { return .Interrupt }
+        if hashing_call(args) is .Some(r) { return r }
+        let (op, p) = payload_of(args)
+        if basic_call(f, op, p) is .Some(r) { return r }
+        if op == "httpReply" {
+            if p is .Bytes { b } { reply.with { mut out => out = b.clone() } }
+            return text_back("")
+        }
+        let .Text { s } = p else { return throw("invalid value") }
+        let j = Json.parse(s) ?? Json.Null
+        if op == "run" { return nested(d, f, work, j) }
+        let out: Result<str, Invalid> = try {
+            if f.tx is .Some(id) { provide { NoteConflicts(conflict) } { provide { sql.InTx(id) } { serve(d, f, op, j)? } } }
+            else { provide { OneSnapshot(f.function.kind == "query", snapshot) } { serve(d, f, op, j)? } }
+        }
+        match out { .Ok(t) => text_back(t), .Err(e) => throw(e.message) }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved { .Missing { failure: ps.failure("NotFound", "none") } }
+    fn module(_name: str) -> ps.ModuleSource { .Missing { failure: ps.failure("ModuleNotFound", "none") } }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
+}
+
+/// The function that a reference names: by its name, or by its module and export as in `todos.list`.
+priv fn referenced(m: Manifest, name: str) -> Option<Function> {
+    if m.function(name) is .Some(f) { return .Some(f.to_owned()) }
+    let parts = name.split(".")
+    if parts.len() < 2 { return .None }
+    let export = parts[parts.len() - 1].clone()
+    let path: Vec<str> = []
+    for i in 0..parts.len() - 1 { path.push(parts[i].clone()) }
+    let module = "pbvex/${std.text.join(path, "/")}.ts"
+    for f in m.functions { if f.module == module && f.export == export { return .Some(f.clone()) } }
+    .None
+}
+
+/// `ctx.run` and its typed forms: a function called by an action, in a run of its own.
+priv fn nested(d: Deployment, f: Frame, work: std.sync.Atomic<u64>, j: Json) -> ps.Return needs { Backend } {
+    let name = j.text("name") ?? ""
+    let want = j.text("type") ?? ""
+    if f.function.kind != "action" && f.function.kind != "httpAction" { return throw("nested calls are not allowed from ${f.function.kind}") }
+    let target: Option<Function> = .None
+    if want == "" {
+        target = referenced(d.manifest, name)
+        if target is .None { return throw("function reference is not registered") }
+    } else if d.manifest.function(name) is .Some(found) { target = .Some(found.to_owned()) }
+    if f.depth + 1 > MAX_NESTED_DEPTH { return throw("nested call depth exceeded") }
+    // Counted before the check and never given back, so failing calls can't be repeated without end.
+    if work.fetch_add(1, std.sync.Ordering.AcqRel) >= MAX_NESTED_CALLS { return throw("nested function work budget exceeded") }
+    let .Some(t) = target else { return throw("function not found") }
+    if t.kind == "httpAction" { return throw("httpAction cannot be invoked from nested calls") }
+    if want != "" && t.kind != want { return throw("function \"$name\" is not a $want") }
+    let args: Json = Json.Null
+    if j.get("args") is .Some(a) { args = a.to_owned() }
+    if args.canonical().len() > d.manifest.limits.args_bytes { return throw("nested function arguments exceeds configured limit") }
+    let inner = f.caller.clone()
+    inner.parent = f.id.clone()
+    inner.root = if f.root == "" { f.id.clone() } else { f.root.clone() }
+    let out: Result<Json, CallError> = try { invoke(d, f.scope.keys, t, args, inner, f.tx, f.depth + 1, f.deadline, work)? }
+    match out {
+        .Ok(v) => text_back(Json.object().with("value", v).encode()),
+        .Err(e) => match e {
+            .App { category, data } => {
+                let app = Json.object().with("category", Json.str(category)).with("hasData", .Bool(data is .Some(_)))
+                if data is .Some(v) { app.set("data", v.clone()) }
+                text_back(Json.object().with("app", app).encode())
+            },
+            .Timeout => if std.sys.Clock.now() >= f.deadline { .Interrupt } else { throw("context deadline exceeded") },
+            _ => throw(e.text()),
+        },
+    }
+}
+
+/// Member `i` of a list argument, as text.
+priv fn entry_text(j: Json, i: u64) -> str {
+    let .Arr(items) = j else { return "" }
+    if i < items.len() { if items[i] is .Str(s) { return s.clone() } }
+    ""
+}
+
+priv fn entry_json(j: Json, i: u64) -> Json {
+    let .Arr(items) = j else { return Json.Null }
+    if i < items.len() { items[i].clone() } else { Json.Null }
+}
+
+/// Serves one call. The prelude has checked the call too, but it runs beside the application's code, so
+/// nothing here relies on that.
+priv fn serve(d: Deployment, f: Frame, op: str, j: Json) -> str needs { Backend } fails { Invalid } {
+    let kind = f.function.kind
+    let acts = kind == "action" || kind == "httpAction"
+    let s = f.scope
+    let word: str = match j { .Str(t) => t.clone(), _ => "" }
+    match op {
+        "checkTable" | "checkIndex" | "checkFilter" | "query" | "get" | "normalizeId" | "insert" | "patch" | "replace" | "delete" => {
+            if acts { return bad("the database is not available in actions")? }
+            let out: Result<str, Invalid> = try {
+                match op {
+                    "checkTable" => { s.check_table(word)?; "null" },
+                    "checkIndex" => { s.check_index(j)?; "null" },
+                    "checkFilter" => { s.check_filter(j)?; "null" },
+                    "query" => s.query(j)?,
+                    "get" => s.get(word)?,
+                    "normalizeId" => s.normalize_id(entry_text(j, 0), entry_text(j, 1))?.encode(),
+                    "insert" => Json.str(s.insert(entry_text(j, 0), entry_json(j, 1))?).encode(),
+                    "patch" => { s.update(entry_text(j, 0), entry_json(j, 1), false)?; "null" },
+                    "replace" => { s.update(entry_text(j, 0), entry_json(j, 1), true)?; "null" },
+                    _ => { s.delete(word)?; "null" },
+                }
+            }
+            match out { .Ok(t) => { return t }, .Err(e) => { return bad("database error: ${e.message}")? } }
+        },
+        "accountExists" => { return if account_known(word) ?? bad("cannot read the accounts")? { "true" } else { "false" } },
+        "storageUrl" => {
+            let link = file_url(entry_text(j, 0), entry_text(j, 1), f.caller.token())?
+            return if link is .Some(u) { Json.str(u).encode() } else { "null" }
+        },
+        "storageMetadata" => {
+            let found = find_file(word) ?? bad("cannot read the file record")?
+            return if found is .Some(x) { x.describe().encode() } else { "null" }
+        },
+        _ => {},
+    }
+    if kind == "query" { return bad("this is not available in queries")? }
+    match op {
+        "storageUpload" => {
+            let policy: Json = Json.Null
+            if !(j is .Null) { policy = image_policy(s.schema, entry_text(j, 0), entry_text(j, 1))? }
+            Json.str(upload_url(f.caller.token(), policy)?).encode()
+        },
+        "storageDelete" => {
+            delete_file(word)?
+            // In a transaction the bytes go after it commits, by `keep_house`.
+            if f.tx is .None { let _ = clean_files(false) ?? false }
+            "null"
+        },
+        "schedule" => {
+            let path = j.text("path") ?? ""
+            let .Some(t) = d.manifest.function(path) else { return bad("invalid function reference")? }
+            if j.text("type") != .Some(t.kind.clone()) || j.text("visibility") != .Some(if t.public { "public" } else { "internal" }) { return bad("function reference mismatch")? }
+            if t.kind != "mutation" && t.kind != "action" { return bad("function is not schedulable")? }
+            let args: Json = Json.object()
+            if j.get("args") is .Some(a) { args = a.to_owned() }
+            if !wire_ok(args) { return bad("invalid scheduled function args")? }
+            if args.canonical().len() > d.manifest.limits.args_bytes { return bad("scheduled function args exceed configured size limit")? }
+            let due = due_time(j.text("what") ?? "", j.num("when") ?? -1.0)?
+            let id = add_job(d.id, d.hash, t.name, args, s.space, due) ?? bad("the function could not be scheduled")?
+            if f.tx is .None { Signals.job_added() }
+            Json.str(id).encode()
+        },
+        "cancelJob" => {
+            if (find_job(word) ?? bad("the job could not be cancelled")?) is .None { return bad("job not found")? }
+            if !(cancel_job(word, s.space) ?? bad("the job could not be cancelled")?) { return bad("job cannot be canceled")? }
+            Signals.job_cancelled(word)
+            "null"
+        },
+        "email" => {
+            if !acts { return bad("email is only available in actions")? }
+            send_email(d.manifest.emails, j)?
+            "null"
+        },
+        "http" => {
+            if !acts { return bad("http is only available in actions")? }
+            send_http(j)?.encode()
+        },
+        _ => bad("unknown call")?,
+    }
+}
+
+/// The image policy that a field declares.
+priv fn image_policy(schema: Json, table: str, field: str) -> Json fails { Invalid } {
+    let .Some(t) = schema_table(schema, table) else { return bad("table \"$table\" is not declared")? }
+    let fields: Json = Json.object()
+    if t.get("fields") is .Some(x) { fields = x.to_owned() }
+    let v = unwrap_validator(field_validator(fields, field) ?? bad("field \"$field\" is not declared")?)
+    if v.text("type") != .Some("image") { return bad("field \"$table.$field\" is not an image field")? }
+    Json.object().with("kind", Json.str("image")).with("thumbs", list_of(strings(v, "thumbs"))).with("mimeTypes", list_of(strings(v, "mimeTypes")))
+}

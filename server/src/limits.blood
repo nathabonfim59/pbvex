@@ -1,0 +1,258 @@
+/// Limits on guessing passwords and one-time codes.
+///
+/// Wrong answers count in three ways, each for a fixed time from the first one, after which counting starts
+/// again. Tries that are refused don't make the wait longer.
+///
+/// - By account and address. This stops ordinary guessing, and only for the address that guesses.
+/// - By address, whatever the account, for trying one password on many accounts.
+/// - By account, whatever the address, for guessing from many addresses. From then on, each address gets one
+///   try, so its owner still gets in from an address that nobody guesses from.
+///
+/// An address that the account has signed in from before is only held to the first.
+namespace pbvex
+
+/// How many wrong answers are allowed in how many milliseconds.
+pub struct Allowance { pair: u64, address: u64, account: u64 }
+
+priv const PASSWORDS: Allowance = Allowance { pair: 10, address: 100, account: 50 }
+priv const CODES: Allowance = Allowance { pair: 5, address: 50, account: 20 }
+priv const PAIR_MS: i64 = 300000
+priv const ADDRESS_MS: i64 = 300000
+priv const ACCOUNT_MS: i64 = 600000
+/// How far apart the clocks of servers, and the times that requests at once started with, can be.
+priv const CLOCKS_APART_MS: i64 = 60000
+priv const TAKEN_MS: i64 = 600000
+priv const KNOWN_MS: i64 = 7776000000
+/// How many counters of each kind are kept, and how many addresses that accounts have signed in from.
+pub const MAX_COUNTERS: u64 = 20000
+
+pub service Tries {
+    /// Counts something that may happen `most` times in ten minutes for a key. When it was too often, it gives the seconds to wait.
+    fn take(kind: str, key: str, most: u64) -> Option<i64>
+    /// Counts a try before it is checked, so that many at once can't get around the limit. When there were too
+    /// many, it gives the seconds to wait, and the try must be refused without checking it.
+    fn begin(kind: str, account: str, address: str) -> Option<i64>
+    /// The try was right.
+    fn passed(kind: str, account: str, address: str)
+}
+
+/// For tests and commands that nobody can reach over the network.
+pub layer FreeTries: Tries {
+    fn take(_kind: str, _key: str, _most: u64) -> Option<i64> { .None }
+    fn begin(_kind: str, _account: str, _address: str) -> Option<i64> { .None }
+    fn passed(_kind: str, _account: str, _address: str) {}
+}
+
+@derive(Copy)
+pub struct Counter { n: u64, since: i64 }
+
+pub struct Counters { life: i64, all: std.SecureMap<str, Counter> }
+
+pub struct Ledger {
+    pairs: Counters
+    addresses: Counters
+    accounts: Counters
+    /// When an account last signed in from an address.
+    known: Counters
+    /// What `take` counts.
+    taken: Counters
+}
+
+pub fn Counters.read(c: Counters, key: str, now: i64) -> Counter {
+    let got = c.all.get_cloned(key) ?? return Counter { n: 0, since: now }
+    // The clock can be set back. By less than a minute it is another request or server that wrote first.
+    if now - got.since >= c.life || now < got.since - CLOCKS_APART_MS { Counter { n: 0, since: now } } else { got }
+}
+
+/// How many counters there are of each kind.
+pub fn Ledger.sizes(l: Ledger) -> [u64; 4] { [l.pairs.all.len(), l.addresses.all.len(), l.accounts.all.len(), l.known.all.len()] }
+
+/// Makes room for another counter: first by dropping the ones that are over, then those of single mistakes, then the older half.
+priv fn Counters.trim(mut c: Counters, now: i64) {
+    if c.all.len() < MAX_COUNTERS { return }
+    let life = c.life
+    c.all.retain({ _, v => now - v.since < life && now >= v.since })
+    if c.all.len() < MAX_COUNTERS / 4 * 3 { return }
+    let times: Vec<i64> = []
+    c.all.for_each({ _, v => times.push(v.since) })
+    times.sort()
+    let middle = times[times.len() / 2]
+    c.all.retain({ _, v => v.since > middle || v.n >= 5 })
+    if c.all.len() < MAX_COUNTERS / 4 * 3 { return }
+    c.all.retain({ _, v => v.since > middle })
+    // All in the same millisecond.
+    if c.all.len() >= MAX_COUNTERS { c.all.clear() }
+}
+
+pub fn Counters.write(mut c: Counters, key: str, v: Counter, now: i64) {
+    if v.n == 0 { let _ = c.all.remove(key); return }
+    if !c.all.contains(key) { c.trim(now) }
+    c.all.insert(key.clone(), v)
+}
+
+priv fn new_ledger() -> std.sync.Mutex<Ledger> needs { std.sys.Random } fails { std.sys.IoError } { std.sync.Mutex.new(empty_ledger()?) }
+
+priv fn empty_ledger() -> Ledger needs { std.sys.Random } fails { std.sys.IoError } {
+    Ledger {
+        pairs: Counters { life: PAIR_MS, all: std.SecureMap.new<str, Counter>()? }, addresses: Counters { life: ADDRESS_MS, all: std.SecureMap.new<str, Counter>()? },
+        accounts: Counters { life: ACCOUNT_MS, all: std.SecureMap.new<str, Counter>()? }, known: Counters { life: KNOWN_MS, all: std.SecureMap.new<str, Counter>()? },
+        taken: Counters { life: TAKEN_MS, all: std.SecureMap.new<str, Counter>()? },
+    }
+}
+
+priv fn wait_of(c: Counter, life: i64, now: i64) -> Option<i64> { .Some(std.num.max((c.since + life - now + 999) / 1000, 1)) }
+
+pub fn Ledger.begin(mut l: Ledger, max: Allowance, account: str, address: str, pair: str, now: i64) -> Option<i64> {
+    let p = l.pairs.read(pair, now)
+    if p.n >= max.pair { return wait_of(p, PAIR_MS, now) }
+    let a = l.addresses.read(address, now)
+    let t = l.accounts.read(account, now)
+    if l.known.read(pair, now).n == 0 {
+        if a.n >= max.address { return wait_of(a, ADDRESS_MS, now) }
+        if t.n >= max.account && p.n > 0 { return wait_of(p, PAIR_MS, now) }
+    }
+    l.pairs.write(pair, Counter { n: p.n + 1, since: p.since }, now)
+    l.addresses.write(address, Counter { n: a.n + 1, since: a.since }, now)
+    l.accounts.write(account, Counter { n: t.n + 1, since: t.since }, now)
+    .None
+}
+
+pub fn Ledger.passed(mut l: Ledger, account: str, address: str, pair: str, now: i64) {
+    l.pairs.write(pair, Counter { n: 0, since: now }, now)
+    // Only this try is taken back, or someone with an account of their own could guess at others without end.
+    let a = l.addresses.read(address, now)
+    if a.n > 0 { l.addresses.write(address, Counter { n: a.n - 1, since: a.since }, now) }
+    let t = l.accounts.read(account, now)
+    if t.n > 0 { l.accounts.write(account, Counter { n: t.n - 1, since: t.since }, now) }
+    l.known.write(pair, Counter { n: 1, since: now }, now)
+}
+
+pub fn Ledger.take(mut l: Ledger, key: str, most: u64, now: i64) -> Option<i64> {
+    let c = l.taken.read(key, now)
+    if c.n >= most { return wait_of(c, TAKEN_MS, now) }
+    l.taken.write(key, Counter { n: c.n + 1, since: c.since }, now)
+    .None
+}
+
+priv fn drop_ledger(move m: std.sync.Mutex<Ledger>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+pub fn create_limit_table() needs { sql.Db } fails { sql.Error } {
+    create_table("CREATE TABLE IF NOT EXISTS pbvex_limits (key TEXT PRIMARY KEY NOT NULL, n INTEGER NOT NULL, since INTEGER NOT NULL, ends INTEGER NOT NULL)")?
+}
+
+pub fn prune_limits() needs { sql.Db, std.sys.Clock } fails { sql.Error } { write_sql("DELETE FROM pbvex_limits WHERE ends < ?1", [sql.int(now_ms())])? }
+
+@derive(sql.Row, Copy)
+priv struct Count { n: i64, since: i64 }
+
+/// Reads a counter in the database, and keeps other servers from it until the transaction ends. The kinds have counters of
+/// their own, so `mark` tells them apart there.
+priv fn Counters.fetch(mut c: Counters, mark: str, key: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let got = sql.returning_opt<Count>("INSERT INTO pbvex_limits (key, n, since, ends) VALUES (?1, 0, ?2, ?2) ON CONFLICT (key) DO UPDATE SET n = pbvex_limits.n RETURNING n, since", [sql.text("$mark$key"), sql.int(now)])?
+    if got is .Some(x) { if x.n > 0 { c.all.insert(key.clone(), Counter { n: x.n.to_u64(), since: x.since }) } }
+}
+
+priv fn Counters.store(c: Counters, mark: str, key: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let v = c.read(key, now)
+    write_sql("UPDATE pbvex_limits SET n = ?2, since = ?3, ends = ?4 WHERE key = ?1", [sql.text("$mark$key"), sql.int(v.n.to_i64()), sql.int(v.since), sql.int(v.since + c.life)])?
+}
+
+/// Counts a try in the database, or takes it back when there is no limit given. All servers take the counters in the same
+/// order, so that none waits for another in a circle.
+priv fn count_together(max: Option<Allowance>, account: str, address: str, pair: str, now: i64) -> Option<i64> needs { sql.Db, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+    let l = empty_ledger()?
+    sql.tx_with(.Immediate) { mut t => provide { sql.InTx(t.id()) } {
+        l.pairs.fetch("p", pair, now)?
+        l.addresses.fetch("a", address, now)?
+        l.accounts.fetch("w", account, now)?
+        l.known.fetch("k", pair, now)?
+        let wait: Option<i64> = .None
+        if max is .Some(m) { wait = l.begin(m, account, address, pair, now) } else { l.passed(account, address, pair, now) }
+        if wait is .None {
+            l.pairs.store("p", pair, now)?
+            l.addresses.store("a", address, now)?
+            l.accounts.store("w", account, now)?
+            if max is .None { l.known.store("k", pair, now)? }
+        }
+        wait
+    } }?
+}
+
+priv fn take_together(key: str, most: u64, now: i64) -> Option<i64> needs { sql.Db, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+    let l = empty_ledger()?
+    sql.tx_with(.Immediate) { mut t => provide { sql.InTx(t.id()) } {
+        l.taken.fetch("m", key, now)?
+        let wait = l.take(key, most, now)
+        if wait is .None { l.taken.store("m", key, now)? }
+        wait
+    } }?
+}
+
+priv struct Keys { account: str, address: str, pair: str }
+
+/// Keys of a fixed size, whatever the client sends.
+priv fn keys_of(kind: str, account: str, address: str) -> Keys {
+    let (who, from) = (short_key("$kind account $account"), short_key("$kind address $address"))
+    let pair = short_key("$who $from")
+    Keys { account: who, address: from, pair }
+}
+
+/// Counts in memory. A restart forgets everything.
+pub layer CountedTries: Tries needs { std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let ledger: std.sync.Mutex<Ledger> = new_ledger()?
+    defer drop_ledger(move ledger)
+    fn begin(kind: str, account: str, address: str) -> Option<i64> {
+        let now = now_ms()
+        let k = keys_of(kind, account, address)
+        ledger.with { mut l => l.begin(allowance(kind), k.account, k.address, k.pair, now) }
+    }
+    fn passed(kind: str, account: str, address: str) {
+        let now = now_ms()
+        let k = keys_of(kind, account, address)
+        ledger.with { mut l => l.passed(k.account, k.address, k.pair, now) }
+    }
+    fn take(kind: str, key: str, most: u64) -> Option<i64> {
+        let now = now_ms()
+        ledger.with { mut l => l.take(short_key("$kind $key"), most, now) }
+    }
+}
+
+priv fn allowance(kind: str) -> Allowance { if kind == "code" { CODES } else { PASSWORDS } }
+
+/// Counts in the database if `on`, because other servers use it too. When that fails, this server counts for itself.
+pub layer SharedTries(on: bool): Tries needs { Tries, sql.Db, std.sys.Clock, std.sys.Random } {
+    fn begin(kind: str, account: str, address: str) -> Option<i64> {
+        let k = keys_of(kind, account, address)
+        if on {
+            let got: Option<Option<i64>> = try count_together(.Some(allowance(kind)), k.account, k.address, k.pair, now_ms())
+            if got is .Some(wait) { return wait }
+        }
+        Tries.begin(kind, account, address)
+    }
+    fn passed(kind: str, account: str, address: str) {
+        let k = keys_of(kind, account, address)
+        if on {
+            let got: Option<Option<i64>> = try count_together(.None, k.account, k.address, k.pair, now_ms())
+            if got is .Some(_) { return }
+        }
+        Tries.passed(kind, account, address)
+    }
+    fn take(kind: str, key: str, most: u64) -> Option<i64> {
+        if on {
+            let got: Option<Option<i64>> = try take_together(short_key("$kind $key"), most, now_ms())
+            if got is .Some(wait) { return wait }
+        }
+        Tries.take(kind, key, most)
+    }
+}
+
+priv fn short_key(text: str) -> str { b64url(std.crypto.sha256(std.bytes.of_str(text)))[0..22].clone() }
+
+priv fn wait_text(seconds: i64) -> str { if seconds < 90 { "$seconds seconds" } else { "${(seconds + 59) / 60} minutes" } }
+
+pub fn too_many_mails(seconds: i64) -> AuthError { AuthError { status: 429, message: "Too many emails were asked for. Try again in ${wait_text(seconds)}.", data: Json.object(), retry: seconds } }
+
+/// What a client hears that has to wait.
+pub fn too_many(seconds: i64) -> AuthError {
+    AuthError { status: 429, message: "Too many failed attempts. Try again in ${wait_text(seconds)}.", data: Json.object(), retry: seconds }
+}

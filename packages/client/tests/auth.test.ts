@@ -177,4 +177,47 @@ describe('native PocketBase authentication', () => {
       'google', 'code', 'verifier', 'myapp://callback', { plan: 'pro' },
     )).resolves.toMatchObject({ record: { id: 'user-1' } });
   });
+
+  describe('the popup of a sign-in through another site', () => {
+    const provider = { name: 'oidc', displayName: 'Site', state: 's', authURL: 'https://site.example/auth?client_id=app&redirect_uri=', codeVerifier: 'verifier' };
+    async function signIn(ready: () => Response) {
+      const bodies: unknown[] = [];
+      const listeners = new Map<string, (event: { data: string }) => void>();
+      vi.stubGlobal('EventSource', class {
+        onerror: unknown = null;
+        addEventListener(name: string, on: (event: { data: string }) => void) {
+          listeners.set(name, on);
+          if (name === '@oauth2') queueMicrotask(() => listeners.get('PB_CONNECT')!({ data: JSON.stringify({ clientId: 'stream-1' }) }));
+        }
+        close() {}
+      });
+      try {
+        const fetch = makeMockFetch(async (request) => {
+          if (request.url.endsWith('/auth-methods')) return json({ oauth2: { enabled: true, providers: [provider] } });
+          bodies.push(await request.json());
+          if (request.url.endsWith('/api/realtime')) return ready();
+          return json({ token: token(), record: { id: 'user-1' } });
+        });
+        const opened: string[] = [];
+        const result = await new Client('http://localhost:8090', { fetch }).auth.collection('users').authWithOAuth2({
+          provider: 'oidc',
+          urlCallback: (url) => { opened.push(url); listeners.get('@oauth2')!({ data: JSON.stringify({ state: 'stream-1', code: 'code' }) }); },
+        });
+        return { bodies, opened, result };
+      } finally { vi.unstubAllGlobals(); }
+    }
+    const direct = 'https://site.example/auth?client_id=app&redirect_uri=http%3A%2F%2Flocalhost%3A8090%2Fapi%2Foauth2-redirect&state=stream-1';
+
+    it('starts at the page that the server names', async () => {
+      const { bodies, opened, result } = await signIn(() => json({ start: '/api/oauth2-start?state=stream-1' }));
+      expect(opened).toEqual(['http://localhost:8090/api/oauth2-start?state=stream-1']);
+      expect(bodies[0]).toEqual({ clientId: 'stream-1', subscriptions: ['@oauth2'], url: direct });
+      expect(result.record.id).toBe('user-1');
+    });
+
+    it('goes to the site itself when a server names none', async () => {
+      const { opened } = await signIn(() => new Response(null, { status: 204 }));
+      expect(opened).toEqual([direct]);
+    });
+  });
 });

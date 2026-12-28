@@ -1,0 +1,99 @@
+/// Unicode normalization, for `String.prototype.normalize`.
+namespace ps
+
+/// Where `x` is in a sorted table, or the table's length.
+priv fn norm_find32(t: [u32], x: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = t.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < t.len() && t[lo] == x { lo } else { t.len() }
+}
+
+priv fn norm_class(c: u32) -> u32 {
+    if c < 768 { return 0 }
+    let lo: u64 = 0
+    let hi = NORM_MARKS.len() / 3
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if NORM_MARKS[mid * 3 + 1] < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo * 3 < NORM_MARKS.len() && NORM_MARKS[lo * 3] <= c { NORM_MARKS[lo * 3 + 2] } else { 0 }
+}
+
+priv fn norm_split(c: u32, compat: bool, mut out: Vec<u32>) {
+    if c < 160 { out.push(c); return }
+    if c >= 44032 && c < 55204 {
+        let s = c - 44032
+        out.push(4352 + s / 588)
+        out.push(4449 + s % 588 / 28)
+        if s % 28 != 0 { out.push(4519 + s % 28) }
+        return
+    }
+    let at = norm_find32(NORM_KEYS, c)
+    if at == NORM_KEYS.len() || (NORM_INFO[at] % 2 == 1 && !compat) { out.push(c); return }
+    let from = (NORM_INFO[at] / 64).to_u64()
+    let n = (NORM_INFO[at] % 64 / 2).to_u64()
+    for i in from..from + n { norm_split(NORM_DATA[i], compat, mut out) }
+}
+
+priv fn norm_join(a: u32, b: u32) -> Option<u32> {
+    if a >= 4352 && a < 4371 && b >= 4449 && b < 4470 { return .Some(44032 + ((a - 4352) * 21 + (b - 4449)) * 28) }
+    if a >= 44032 && a < 55204 && (a - 44032) % 28 == 0 && b > 4519 && b < 4547 { return .Some(a + (b - 4519)) }
+    let want = a.to_u64() * 4294967296 + b.to_u64()
+    let lo: u64 = 0
+    let hi = NORM_PAIRS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if NORM_PAIRS[mid] < want { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < NORM_PAIRS.len() && NORM_PAIRS[lo] == want { .Some(NORM_JOINED[lo]) } else { .None }
+}
+
+/// `text` in the normalization form that `compat` (the K forms) and `join` (the C forms) name.
+priv fn norm_text(text: str, compat: bool, join: bool) -> str {
+    let cs: Vec<u32> = []
+    for c in text.chars() { norm_split(c, compat, mut cs) }
+    // Marks after the same letter go in the order of their classes.
+    let classes: Vec<u32> = []
+    for c in cs { classes.push(norm_class(c)) }
+    let start: u64 = 0
+    while start < cs.len() {
+        if classes[start] == 0 { start += 1; continue }
+        let end = start
+        while end < cs.len() && classes[end] != 0 { end += 1 }
+        // The place in the text breaks ties, so equal classes keep their order.
+        let order: Vec<u64> = []
+        for i in start..end { order.push(classes[i].to_u64() * 4294967296 + i) }
+        order.sort()
+        let run: Vec<u32> = []
+        for o in order { run.push(cs[o % 4294967296]) }
+        for i in start..end { classes[i] = (order[i - start] / 4294967296).to_u32(); cs[i] = run[i - start] }
+        start = end
+    }
+    if !join { return norm_show(cs) }
+    let out: Vec<u32> = []
+    let letter: Option<u64> = .None
+    let last: u32 = 0
+    for i in 0..cs.len() {
+        let k = classes[i]
+        if letter is .Some(at) {
+            // A mark joins its letter unless one of the same or a higher class is in between.
+            if last < k || (last == 0 && out.len() == at + 1) {
+                if norm_join(out[at], cs[i]) is .Some(one) { out[at] = one; continue }
+            }
+        }
+        if k == 0 { letter = .Some(out.len()) }
+        last = k
+        out.push(cs[i])
+    }
+    norm_show(out)
+}
+
+priv fn norm_show(cs: Vec<u32>) -> str {
+    let out = std.text.with_capacity(cs.len())
+    for c in cs { std.text.push_char(mut out, std.text.Char(c)) }
+    out
+}

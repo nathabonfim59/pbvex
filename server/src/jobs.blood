@@ -1,0 +1,161 @@
+/// The queue of scheduled functions.
+namespace pbvex
+
+pub const JOB_LEASE_MS: i64 = 120000
+pub const JOB_ATTEMPTS: i64 = 5
+priv const MAX_DELAY_MS: f64 = 157680000000.0
+priv const MAX_AHEAD_MS: f64 = 3153600000000.0
+
+@derive(sql.Row)
+pub struct Job {
+    pub id: str
+    pub deployment: str
+    pub function: str
+    /// Hash of the bundle that the job was scheduled from.
+    pub bundle: str
+    pub args: str
+    /// The component that scheduled the job, or `root`. Only it can cancel the job.
+    pub owner: str
+    pub status: str
+    pub due: i64
+    pub started: i64
+    pub finished: i64
+    pub attempts: i64
+    pub lease: str
+    pub lease_ends: i64
+    pub result: str
+    pub error: str
+    pub metadata: str
+}
+
+priv const JOB_COLUMNS: str = "id, deployment, function, bundle, args, owner, status, due, started, finished, attempts, lease, lease_ends, result, error, metadata"
+
+pub fn create_job_table() needs { sql.Db } fails { sql.Error } {
+    create_table("CREATE TABLE IF NOT EXISTS pbvex_jobs (id TEXT PRIMARY KEY NOT NULL, deployment TEXT NOT NULL, function TEXT NOT NULL, bundle TEXT NOT NULL, args TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, due INTEGER NOT NULL, started INTEGER NOT NULL DEFAULT 0, finished INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, lease TEXT NOT NULL DEFAULT '', lease_ends INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL DEFAULT 'null', error TEXT NOT NULL DEFAULT '', metadata TEXT NOT NULL DEFAULT 'null')")?
+    write_sql("CREATE INDEX IF NOT EXISTS pbvex_jobs_due ON pbvex_jobs (status, due)", [])?
+    write_sql("CREATE INDEX IF NOT EXISTS pbvex_jobs_list ON pbvex_jobs (due, id)", [])?
+    write_sql("CREATE INDEX IF NOT EXISTS pbvex_jobs_deployment ON pbvex_jobs (deployment)", [])?
+}
+
+/// Turns the time a function asked for into a due time. `what` is `runAfter` or `runAt`.
+pub fn due_time(what: str, when: f64) -> i64 needs { std.sys.Clock } fails { Invalid } {
+    let now = now_ms()
+    if what == "runAfter" {
+        if !(when >= 0.0) { return bad("delayMs must be non-negative")? }
+        if when > MAX_DELAY_MS { return bad("delayMs exceeds maximum allowed delay")? }
+        return now + when.to_i64()
+    }
+    if !(when >= now.to_f64() - 60000.0) { return bad("scheduledAt must be in the future")? }
+    if when > now.to_f64() + MAX_AHEAD_MS { return bad("scheduledAt exceeds maximum allowed schedule time")? }
+    when.to_i64()
+}
+
+pub fn add_job(deployment: str, bundle: str, function: str, args: Json, owner: str, due: i64) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let id = random_id()?
+    write_sql("INSERT INTO pbvex_jobs (id, deployment, function, bundle, args, owner, status, due) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)", [sql.text(id), sql.text(deployment), sql.text(function), sql.text(bundle), sql.text(args.encode()), sql.text(owner), sql.int(due)])?
+    id
+}
+
+pub fn find_job(id: str) -> Option<Job> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Job>("SELECT $JOB_COLUMNS FROM pbvex_jobs WHERE id = ?1", [sql.text(id)])?
+}
+
+/// Cancels a job that isn't finished. A job that is running loses its lease, so that nothing it still
+/// does is committed. `owner` limits which jobs can be cancelled, unless it is empty.
+pub fn cancel_job(id: str, owner: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.exec("UPDATE pbvex_jobs SET status = 'canceled', lease = '', lease_ends = 0, finished = ?2 WHERE id = ?1 AND status IN ('pending', 'running') AND (?3 = '' OR owner = ?3)", [sql.text(id), sql.int(now_ms()), sql.text(owner)])? > 0
+}
+
+pub fn retry_job(id: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.exec("UPDATE pbvex_jobs SET status = 'pending', due = ?2, attempts = 0, started = 0, finished = 0, error = '', result = 'null', metadata = 'null', lease = '', lease_ends = 0 WHERE id = ?1 AND status IN ('completed', 'failed', 'canceled')", [sql.text(id), sql.int(now_ms())])? > 0
+}
+
+/// Takes the next due job, or one whose server stopped while running it.
+pub fn claim_job() -> Option<Job> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let now = now_ms()
+    // Looking first keeps an idle server from taking the write lock.
+    let id = sql.scalar_opt<str>("SELECT id FROM pbvex_jobs WHERE status = 'pending' AND due <= ?1 ORDER BY due, id LIMIT 1", [sql.int(now)])?
+    if id is .None { id = sql.scalar_opt<str>("SELECT id FROM pbvex_jobs WHERE status = 'running' AND lease_ends <= ?1 LIMIT 1", [sql.int(now)])? }
+    let next = id ?? return .None
+    sql.returning_opt<Job>("UPDATE pbvex_jobs SET status = 'running', lease = ?2, lease_ends = ?3, attempts = attempts + 1, started = CASE WHEN started = 0 THEN ?1 ELSE started END WHERE id = ?4 AND ((status = 'pending' AND due <= ?1) OR (status = 'running' AND lease_ends <= ?1)) RETURNING $JOB_COLUMNS", [sql.int(now), sql.text(random_hex(16)?), sql.int(now + JOB_LEASE_MS), sql.text(next)])?
+}
+
+/// When the next pending job is due.
+pub fn next_due() -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<i64>("SELECT due FROM pbvex_jobs WHERE status = 'pending' ORDER BY due LIMIT 1", [])?
+}
+
+pub fn holds_lease(id: str, lease: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM pbvex_jobs WHERE id = ?1 AND status = 'running' AND lease = ?2", [sql.text(id), sql.text(lease)])? > 0
+}
+
+/// Extends the lease of a job that is still running, and says whether it is still ours.
+pub fn renew_job(id: str, lease: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.exec("UPDATE pbvex_jobs SET lease_ends = ?3 WHERE id = ?1 AND status = 'running' AND lease = ?2", [sql.text(id), sql.text(lease), sql.int(now_ms() + JOB_LEASE_MS)])? > 0
+}
+
+/// Records a job's result, unless it was cancelled or taken over in the meantime.
+pub fn complete_job(id: str, lease: str, result: Json) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.exec("UPDATE pbvex_jobs SET status = 'completed', result = ?3, metadata = 'null', finished = ?4, lease = '', lease_ends = 0 WHERE id = ?1 AND status = 'running' AND lease = ?2", [sql.text(id), sql.text(lease), sql.text(result.canonical()), sql.int(now_ms())])? > 0
+}
+
+pub fn fail_job(id: str, lease: str, kind: str, message: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let text: str = if message.len() > 5000 { message[0..message.floor_char_boundary(5000)].clone() } else { message.clone() }
+    let details = Json.object().with("errorType", Json.str(kind)).with("errorMessage", Json.str(text)).canonical()
+    write_sql("UPDATE pbvex_jobs SET status = 'failed', error = ?3, metadata = ?4, result = 'null', finished = ?5, lease = '', lease_ends = 0 WHERE id = ?1 AND status = 'running' AND lease = ?2", [sql.text(id), sql.text(lease), sql.text(text), sql.text(details), sql.int(now_ms())])?
+}
+
+/// Puts a job back in the queue, later each time, until it has used up its attempts.
+pub fn postpone_job(j: Job) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    if j.attempts >= JOB_ATTEMPTS { return fail_job(j.id, j.lease, "max_attempts", "max attempts exceeded")? }
+    let base: i64 = 1000
+    for _ in 1..j.attempts { base = std.num.min(base * 2, 60000) }
+    let noise = std.sys.Random.bytes(4)?
+    let jitter = (noise[0].to_i64() * 65536 + noise[1].to_i64() * 256 + noise[2].to_i64()) % base
+    write_sql("UPDATE pbvex_jobs SET status = 'pending', due = ?3, lease = '', lease_ends = 0 WHERE id = ?1 AND status = 'running' AND lease = ?2", [sql.text(j.id), sql.text(j.lease), sql.int(now_ms() + std.num.min(base + jitter, 60000))])?
+}
+
+/// Gives back a job because the server is stopping. It doesn't count as an attempt.
+pub fn release_job(j: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    write_sql("UPDATE pbvex_jobs SET status = 'pending', due = ?3, attempts = attempts - 1, lease = '', lease_ends = 0 WHERE id = ?1 AND status = 'running' AND lease = ?2", [sql.text(j.id), sql.text(j.lease), sql.int(now_ms())])?
+}
+
+pub fn prune_jobs(keep_ms: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    write_sql("DELETE FROM pbvex_jobs WHERE id IN (SELECT id FROM pbvex_jobs WHERE status IN ('completed', 'failed', 'canceled') AND finished < ?1 LIMIT 1000)", [sql.int(now_ms() - keep_ms)])?
+}
+
+priv fn time_or_zero(ms: i64) -> Json { Json.str(if ms == 0 { "0001-01-01T00:00:00Z" } else { iso_ms(ms) }) }
+
+/// The job as the admin API reports it.
+pub fn Job.describe(j: Job) -> Json {
+    let out = Json.object().with("id", Json.str(j.id)).with("deploymentId", Json.str(j.deployment)).with("type", Json.str("scheduled")).with("status", Json.str(j.status))
+        .with("function", Json.str(j.function)).with("owner", Json.str(j.owner)).with("args", Json.parse(j.args) ?? Json.Null)
+        .with("scheduledAt", time_or_zero(j.due)).with("started", time_or_zero(j.started)).with("finished", time_or_zero(j.finished)).with("attempts", Json.int(j.attempts)).with("leaseExpiresAt", time_or_zero(j.lease_ends))
+    let result = Json.parse(j.result) ?? Json.Null
+    if !(result is .Null) { out.set("result", result) }
+    if j.error != "" { out.set("error", Json.str(j.error)) }
+    let metadata = Json.parse(j.metadata) ?? Json.Null
+    if !(metadata is .Null) { out.set("metadata", metadata) }
+    out
+}
+
+/// One page of jobs, latest first. `cursor` is empty for the first page.
+pub fn list_jobs(status: str, limit: u64, cursor: str, function: str = "") -> Json needs { sql.Db } fails { sql.Error, Invalid } {
+    let known: Vec<str> = ["", "pending", "running", "completed", "failed", "canceled"]
+    if !known.contains(status) { return bad("invalid job status")? }
+    let due: i64 = std.i64.MAX
+    let id = ""
+    if cursor != "" {
+        let j = Json.parse_bytes(b64url_decode(cursor) ?? bad("invalid job cursor")?)?
+        due = (j.num("due") ?? bad("invalid job cursor")?).to_i64()
+        id = j.text("id") ?? bad("invalid job cursor")?
+    }
+    let total = sql.scalar<i64>("SELECT count(*) FROM pbvex_jobs WHERE (?1 = '' OR status = ?1) AND (?2 = '' OR function = ?2)", [sql.text(status), sql.text(function)])?
+    let rows = sql.query_as<Job>("SELECT $JOB_COLUMNS FROM pbvex_jobs WHERE (?1 = '' OR status = ?1) AND (due, id) < (?2, ?3) AND (?5 = '' OR function = ?5) ORDER BY due DESC, id DESC LIMIT ?4", [sql.text(status), sql.int(due), sql.text(id), sql.int(limit.to_i64() + 1), sql.text(function)])?
+    let more = rows.len() > limit
+    let items: Vec<Json> = []
+    for i in 0..std.num.min(rows.len(), limit) { items.push(rows[i].describe()) }
+    let out = Json.object().with("total", Json.int(total)).with("items", .Arr(items)).with("limit", Json.int(limit.to_i64())).with("hasMore", .Bool(more))
+    if more { out.set("nextCursor", Json.str(b64url(std.bytes.of_str(Json.object().with("due", Json.int(rows[limit - 1].due)).with("id", Json.str(rows[limit - 1].id)).encode())))) }
+    out
+}

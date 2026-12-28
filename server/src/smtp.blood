@@ -1,0 +1,213 @@
+/// Sending mail through an SMTP server.
+namespace pbvex
+
+priv const MAIL_WAIT_NS: u64 = 30000000000
+
+/// A connection that a conversation with a mail server runs over.
+priv service MailLine {
+    fn hear() -> Vec<u8> fails { Invalid }
+    fn say(data: [u8]) fails { Invalid }
+}
+
+priv layer PlainLine(fd: std.os.Fd): MailLine needs { std.sys.Net, std.sys.Poll } {
+    fn hear() -> Vec<u8> fails { Invalid } { hear_from(fd, MAIL_WAIT_NS) catch { _ => bad("the mail server did not answer")? } }
+    fn say(data: [u8]) fails { Invalid } { std.sys.Net.send(fd, data) catch { _ => fail Invalid { message: "the mail server hung up" } } }
+}
+
+priv layer SafeLine(stream: http.TlsStream): MailLine needs { http.Tls } {
+    fn hear() -> Vec<u8> fails { Invalid } { (http.Tls.read_within(stream, 65536, .Some(MAIL_WAIT_NS)) catch { _ => .None }) ?? bad("the mail server did not answer")? }
+    fn say(data: [u8]) fails { Invalid } {
+        let at: u64 = 0
+        while at < data.len() {
+            let n = (http.Tls.write_some_within(stream, data[at..data.len()], .Some(MAIL_WAIT_NS)) catch { _ => .None }) ?? bad("the mail server hung up")?
+            if n == 0 { fail Invalid { message: "the mail server hung up" } }
+            at += n
+        }
+        while (http.Tls.write_some_within(stream, [], .Some(MAIL_WAIT_NS)) catch { _ => .None }) is .None { fail Invalid { message: "the mail server hung up" } }
+    }
+}
+
+/// Delivers through the server in the settings.
+pub layer SmtpMailer: Mailer needs { Site, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn send(m: Mail) fails { Invalid } {
+        let s = Site.settings()
+        let .Some(server) = s.smtp else { return bad("email is not configured")? }
+        let text = compose(m, now_ms(), random_hex(16) ?? bad("cannot send email")?)
+        let addresses = std.sys.Dns.resolve(server.host) catch { _ => bad("cannot find the mail server")? }
+        let fd = dial(addresses, server.port)?
+        provide { http.tls.Live } { talk(move fd, server, m, text)? }
+    }
+}
+
+priv fn dial(addresses: Vec<str>, port: u16) -> std.os.Fd needs { std.sys.Net } fails { Invalid } {
+    for a in std.sys.SocketAddr.from_dns(addresses, port) ?? bad("cannot find the mail server")? {
+        let got = try std.sys.Net.connect(a, .Some(std.os.Timespec { sec: 15, nsec: 0 }))
+        match move got { .Ok(fd) => { return fd }, .Err(_) => {} }
+    }
+    fail Invalid { message: "cannot reach the mail server" }
+}
+
+priv fn talk(move fd: std.os.Fd, server: Smtp, m: Mail, text: str) needs { std.sys.Net, std.sys.Poll, http.Tls } fails { Invalid } {
+    let secure = server.tls
+    if !secure {
+        let first: Result<bool, Invalid> = try { provide { PlainLine(fd) } { open_mail(server, m, text)? } }
+        match first {
+            .Ok(upgrade) => { if !upgrade { std.sys.Net.close_quiet(move fd); return } },
+            .Err(e) => { std.sys.Net.close_quiet(move fd); fail e },
+        }
+    }
+    let raw = std.os.into_raw(move fd)
+    let opened = try http.Tls.connect(raw.to_u64(), http.TlsConnectConfig { server_name: server.host.clone(), alpn_h2: false, timeout_ms: 15000 })
+    match move opened {
+        .Err(_) => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            fail Invalid { message: "cannot make a secure connection to the mail server" }
+        },
+        .Ok(o) => {
+            let http.TlsOpened { stream, .. } = move o
+            let done: Result<(), Invalid> = try { provide { SafeLine(stream) } {
+                if secure { let _ = answer(220)? }
+                let offers = greet()?
+                hand_over(server, m, text, offers, true)?
+            } }
+            http.Tls.close(move stream)
+            done?
+        },
+    }
+}
+
+/// Starts without encryption, and delivers that way only when the server offers nothing better.
+/// Returns true when the server is waiting for a TLS handshake.
+priv fn open_mail(server: Smtp, m: Mail, text: str) -> bool needs { MailLine } fails { Invalid } {
+    let _ = answer(220)?
+    let offers = greet()?
+    if offers.contains("STARTTLS") {
+        MailLine.say(std.bytes.of_str("STARTTLS\r\n"))?
+        let _ = answer(220)?
+        return true
+    }
+    hand_over(server, m, text, offers, false)?
+    false
+}
+
+/// Says hello, and returns what the server offers, in capitals.
+priv fn greet() -> Vec<str> needs { MailLine } fails { Invalid } {
+    let offers: Vec<str> = []
+    for line in ask_mail("EHLO localhost", 250)?.lines() { if line.len() > 4 { offers.push(line[4..line.len()].trim().upper()) } }
+    offers
+}
+
+priv fn hand_over(server: Smtp, m: Mail, text: str, offers: Vec<str>, secure: bool) needs { MailLine } fails { Invalid } {
+    if server.username != "" {
+        if !secure && server.host != "localhost" && server.host != "127.0.0.1" { fail Invalid { message: "the mail server offers no encryption, so the password was not sent" } }
+        let plain = false
+        for o in offers { if o.starts_with("AUTH ") && o.contains("PLAIN") { plain = true } }
+        if plain {
+            let secret = std.enc.base64_str(std.bytes.of_str("\u{0}${server.username}\u{0}${server.password}"), .Standard)
+            let _ = ask_mail("AUTH PLAIN $secret", 235)?
+        } else {
+            let _ = ask_mail("AUTH LOGIN", 334)?
+            let _ = ask_mail(std.enc.base64_str(std.bytes.of_str(server.username), .Standard), 334)?
+            let _ = ask_mail(std.enc.base64_str(std.bytes.of_str(server.password), .Standard), 235)?
+        }
+    }
+    let _ = ask_mail("MAIL FROM:<${one_line(m.from.address)}>", 250)?
+    for list in [m.to.clone(), m.cc.clone(), m.bcc.clone()] { for a in list { let _ = ask_mail("RCPT TO:<${one_line(a.address)}>", 250)? } }
+    let _ = ask_mail("DATA", 354)?
+    let _ = ask_mail("$text\r\n.", 250)?
+    // The message is accepted, so how the goodbye goes doesn't matter.
+    MailLine.say(std.bytes.of_str("QUIT\r\n")) catch { Invalid { .. } => {} }
+}
+
+priv fn ask_mail(line: str, want: u64) -> str needs { MailLine } fails { Invalid } {
+    MailLine.say(std.bytes.of_str("$line\r\n"))?
+    answer(want)?
+}
+
+/// Reads one whole reply, whose last line has a space after the code.
+priv fn answer(want: u64) -> str needs { MailLine } fails { Invalid } {
+    let all: Vec<u8> = []
+    loop {
+        let more = MailLine.hear()?
+        if more.len() == 0 || all.len() > 262144 { return bad("the mail server hung up")? }
+        for b in more { all.push(b) }
+        if all[all.len() - 1] != '\n' { continue }
+        let text = std.text.from_utf8_slice(all) ?? bad("the mail server gave a malformed answer")?
+        let last = ""
+        for l in text.lines() { last = l.clone() }
+        if last.len() < 3 { return bad("the mail server gave a malformed answer")? }
+        if last.len() > 3 && last.byte(3) == '-' { continue }
+        let code = std.num.parse_u64(piece(last, 0, 3) ?? "") ?? bad("the mail server gave a malformed answer")?
+        if code == want || (want == 250 && code == 251) { return text }
+        return bad("the mail server refused the message with code $code")?
+    }
+}
+
+priv fn one_line(s: str) -> str from {} { s.replace("\r", "").replace("\n", "") }
+
+// --- the message ---
+
+/// The whole message, without the final dot. Its bodies are in base64, so no line starts with a dot.
+pub fn compose(m: Mail, now: i64, id: str) -> str {
+    let out = "From: ${address_text(m.from)}\r\n"
+    for (name, list) in [("To", m.to.clone()), ("Cc", m.cc.clone())] {
+        if list.len() == 0 { continue }
+        let parts: Vec<str> = []
+        for a in list { parts.push(address_text(a)) }
+        out.push("$name: ${std.text.join(parts, ",\r\n ")}\r\n")
+    }
+    let sign = m.from.address.find("@") ?? 0
+    let host = if sign > 0 { one_line(m.from.address[sign + 1..m.from.address.len()].clone()) } else { "localhost" }
+    out.push("Subject: ${header_text(m.subject)}\r\nDate: ${http_date(now / 1000).replace("GMT", "+0000")}\r\nMessage-ID: <$id@$host>\r\nMIME-Version: 1.0\r\n")
+    if m.html == "" || m.text == "" {
+        let kind = if m.html == "" { "plain" } else { "html" }
+        out.push("Content-Type: text/$kind; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${folded(if m.html == "" { m.text } else { m.html })}")
+        return out
+    }
+    out.push("Content-Type: multipart/alternative; boundary=\"b$id\"\r\n\r\n")
+    for (kind, body) in [("plain", m.text.clone()), ("html", m.html.clone())] {
+        out.push("--b$id\r\nContent-Type: text/$kind; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${folded(body)}\r\n")
+    }
+    out.push("--b$id--")
+    out
+}
+
+/// Base64 in lines of 76 characters.
+priv fn folded(text: str) -> str {
+    let all = std.enc.base64_str(std.bytes.of_str(text), .Standard)
+    let out = ""
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.num.min(at + 76, all.len())
+        if at > 0 { out.push("\r\n") }
+        out.push(all[at..end])
+        at = end
+    }
+    out
+}
+
+priv fn address_text(a: Address) -> str {
+    let address = "<${one_line(a.address)}>"
+    let name = one_line(a.name)
+    if name == "" { return address }
+    if plain_text(name) { "\"${name.replace("\\", "\\\\").replace("\"", "\\\"")}\" $address" } else { "${header_text(name)} $address" }
+}
+
+priv fn plain_text(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if b < ' ' || b > '~' { return false } }
+    true
+}
+
+/// Header text, in encoded words when it has more than printable ASCII or is long.
+priv fn header_text(text: str) -> str {
+    let s = one_line(text)
+    if plain_text(s) && s.len() <= 200 && !s.contains("=?") { return s }
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let end = s.floor_char_boundary(std.num.min(at + 45, s.len()))
+        words.push("=?UTF-8?B?${std.enc.base64_str(std.bytes.of_str(s[at..end]), .Standard)}?=")
+        at = end
+    }
+    std.text.join(words, "\r\n ")
+}

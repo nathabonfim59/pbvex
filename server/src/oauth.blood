@@ -1,0 +1,234 @@
+/// Signing in through other sites with OAuth 2.
+namespace pbvex
+
+struct Provider { name: str, title: str, auth: str, token: str, user: str, scopes: str }
+
+priv fn known_provider(name: str) -> Option<Provider> {
+    let p: (str, str, str, str, str) = match name {
+        "google" => ("Google", "https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "https://www.googleapis.com/oauth2/v3/userinfo", "https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email"),
+        "github" => ("GitHub", "https://github.com/login/oauth/authorize", "https://github.com/login/oauth/access_token", "https://api.github.com/user", "read:user user:email"),
+        "discord" => ("Discord", "https://discord.com/api/oauth2/authorize", "https://discord.com/api/oauth2/token", "https://discord.com/api/users/@me", "identify email"),
+        "microsoft" => ("Microsoft", "https://login.microsoftonline.com/common/oauth2/v2.0/authorize", "https://login.microsoftonline.com/common/oauth2/v2.0/token", "https://graph.microsoft.com/v1.0/me", "User.Read"),
+        "oidc" | "oidc2" | "oidc3" => ("OIDC", "", "", "", "openid email profile"),
+        _ => { return .None },
+    }
+    .Some(Provider { name: name.clone(), title: p.0.clone(), auth: p.1.clone(), token: p.2.clone(), user: p.3.clone(), scopes: p.4.clone() })
+}
+
+/// A provider as the group configures it, with its settings.
+priv fn provider_of(g: Group, name: str) -> Option<(Provider, Json)> {
+    for c in member_list(g.option("oauth2"), "providers") {
+        if c.text("name") != .Some(name.clone()) { continue }
+        let p = known_provider(name) ?? return .None
+        let own = c.text("authURL") ?? ""
+        if own != "" { p.auth = own }
+        own = c.text("tokenURL") ?? ""
+        if own != "" { p.token = own }
+        own = c.text("userInfoURL") ?? ""
+        if own != "" { p.user = own }
+        own = c.text("displayName") ?? ""
+        if own != "" { p.title = own }
+        if p.auth == "" || p.token == "" || p.user == "" || (c.text("clientId") ?? "") == "" { return .None }
+        return .Some((p, c.clone()))
+    }
+    .None
+}
+
+/// Whether an address leads to a site that some group lets people sign in with, so that the server doesn't send anybody elsewhere.
+pub fn leads_to_provider(url: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if url.len() > 8000 { return false }
+    for row in sql.query_as<GroupRow>("SELECT id, name, options, fields FROM pbvex_groups ORDER BY id", [])? {
+        let g = find_group(row.id)? ?? continue
+        if !enabled(g.option("oauth2")) { continue }
+        for c in member_list(g.option("oauth2"), "providers") {
+            let found = provider_of(g, c.text("name") ?? "")
+            let .Some((p, _)) = found else { continue }
+            let own = lower(p.auth)
+            if (own.starts_with("https://") || own.starts_with("http://")) && url.starts_with("${p.auth}${if p.auth.contains("?") { "&" } else { "?" }}") { return true }
+        }
+    }
+    false
+}
+
+pub fn auth_methods(g: Group) -> Json needs { std.sys.Random } fails { std.os.Errno } {
+    let password = g.option("passwordAuth")
+    let otp = g.option("otp")
+    let mfa = g.option("mfa")
+    let oauth = g.option("oauth2")
+    let list: Vec<Json> = []
+    if enabled(oauth) {
+        for c in member_list(oauth, "providers") {
+            let name = c.text("name") ?? ""
+            let found = provider_of(g, name)
+            let .Some((p, conf)) = found else { continue }
+            let state = random_hex(15)?
+            let verifier = b64url(std.sys.Random.bytes(32)?)
+            let challenge = b64url(std.crypto.sha256(std.bytes.of_str(verifier)))
+            let pkce = !(conf.get("pkce") is .Some(.Bool(false)))
+            let query: Vec<(str, str)> = [("client_id", conf.text("clientId") ?? ""), ("response_type", "code"), ("scope", p.scopes.clone()), ("state", state.clone())]
+            if pkce { query.push(("code_challenge", challenge.clone())); query.push(("code_challenge_method", "S256")) }
+            let url = "${p.auth}${if p.auth.contains("?") { "&" } else { "?" }}${encode_query(query)}&redirect_uri="
+            list.push(Json.object().with("name", Json.str(name)).with("displayName", Json.str(p.title)).with("logo", Json.str("")).with("state", Json.str(state)).with("authURL", Json.str(url)).with("authUrl", Json.str(url))
+                .with("codeVerifier", Json.str(if pkce { verifier } else { "" })).with("codeChallenge", Json.str(if pkce { challenge } else { "" })).with("codeChallengeMethod", Json.str(if pkce { "S256" } else { "" })))
+        }
+    }
+    let fields: Vec<str> = if enabled(password) { strings(password, "identityFields") } else { [] }
+    Json.object().with("password", Json.object().with("enabled", .Bool(enabled(password))).with("identityFields", list_of(fields)))
+        .with("oauth2", Json.object().with("enabled", .Bool(enabled(oauth))).with("providers", .Arr(list.clone())))
+        .with("mfa", Json.object().with("enabled", .Bool(enabled(mfa))).with("duration", .Num(if enabled(mfa) { mfa.num("duration") ?? 0.0 } else { 0.0 })))
+        .with("otp", Json.object().with("enabled", .Bool(enabled(otp))).with("duration", .Num(if enabled(otp) { otp.num("duration") ?? 0.0 } else { 0.0 })))
+        .with("authProviders", .Arr(list)).with("emailPassword", .Bool(fields.contains("email"))).with("usernamePassword", .Bool(fields.contains("username")))
+}
+
+/// What a provider says about the person who signed in.
+struct Person {
+    id: str
+    name: str
+    username: str
+    /// Only an address that the provider says it has checked, because it opens the account that has it.
+    email: str
+    /// An address that nobody has checked. A new account can start with it, unverified.
+    claimed: str = ""
+    avatar: str
+    raw: Json
+}
+
+priv fn get_json(url: str, token: str) -> Json needs { http.Client } fails { AuthError } {
+    let req = http.ClientRequest.new(.Get, url)
+    req = http.ClientRequest.with_header(move req, "Authorization", "Bearer $token") ?? auth_fail(400, "Failed to fetch OAuth2 user.")?
+    req = http.ClientRequest.with_header(move req, "Accept", "application/json") ?? auth_fail(400, "Failed to fetch OAuth2 user.")?
+    req = http.ClientRequest.with_header(move req, "User-Agent", "pbvex") ?? auth_fail(400, "Failed to fetch OAuth2 user.")?
+    let res = http.Client.execute(http.ClientRequest.with_max_response_bytes(move req, 1048576)) ?? auth_fail(400, "Failed to fetch OAuth2 user.")?
+    if res.status < 200 || res.status > 299 { return auth_fail(400, "Failed to fetch OAuth2 user.")? }
+    Json.parse_bytes(res.body) ?? auth_fail(400, "Failed to fetch OAuth2 user.")?
+}
+
+priv fn truthy(j: Json, key: str) -> bool {
+    let .Some(v) = j.get(key) else { return false }
+    match v { .Bool(b) => b, .Str(s) => s == "true" || s == "1", _ => false }
+}
+
+priv fn fetch_person(p: Provider, token: str) -> Person needs { http.Client } fails { AuthError } {
+    let raw = get_json(p.user, token)?
+    let out = Person { id: raw.text("sub") ?? "", name: raw.text("name") ?? "", username: "", email: "", avatar: raw.text("picture") ?? "", raw: raw.clone() }
+    match p.name {
+        "github" => {
+            out.id = if raw.get("id") is .Some(n) { n.encode() } else { "" }
+            out.username = raw.text("login") ?? ""
+            out.avatar = raw.text("avatar_url") ?? ""
+            if get_json("https://api.github.com/user/emails", token)? is .Arr(list) {
+                for e in list { if truthy(e, "primary") && truthy(e, "verified") { out.email = e.text("email") ?? "" } }
+            }
+        },
+        "discord" => {
+            out.id = raw.text("id") ?? ""
+            out.username = raw.text("username") ?? ""
+            out.name = raw.text("global_name") ?? out.username.clone()
+            let hash = raw.text("avatar") ?? ""
+            if hash != "" { out.avatar = "https://cdn.discordapp.com/avatars/${out.id}/$hash.png" }
+            if truthy(raw, "verified") { out.email = raw.text("email") ?? "" }
+        },
+        "microsoft" => {
+            out.id = raw.text("id") ?? ""
+            out.name = raw.text("displayName") ?? ""
+            // Whoever runs a directory at Microsoft can write any address here.
+            out.claimed = raw.text("mail") ?? ""
+        },
+        _ => {
+            out.username = raw.text("preferred_username") ?? ""
+            if truthy(raw, "email_verified") { out.email = raw.text("email") ?? "" }
+        },
+    }
+    if out.id == "" { return auth_fail(400, "Failed to fetch OAuth2 user.")? }
+    out
+}
+
+pub fn with_provider(g: Group, r: AuthRequest) -> (u16, Json) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random } fails { AuthError, sql.Error, std.os.Errno } {
+    if !enabled(g.option("oauth2")) { return auth_fail(403, "The collection is not configured to allow OAuth2 authentication.")? }
+    let name = needed(r.body, "provider", 100)?
+    let code = needed(r.body, "code", 8192)?
+    let (p, conf) = provider_of(g, name) ?? fail field_error("provider", "validation_invalid_provider", "Provider with name $name is missing or is not enabled.")
+    let form: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", r.body.text("redirectURL") ?? r.body.text("redirectUrl") ?? ""), ("client_id", conf.text("clientId") ?? ""), ("client_secret", conf.text("clientSecret") ?? "")]
+    if !(conf.get("pkce") is .Some(.Bool(false))) { form.push(("code_verifier", r.body.text("codeVerifier") ?? "")) }
+    let req = http.ClientRequest.new(.Post, p.token)
+    req = http.ClientRequest.with_header(move req, "Content-Type", "application/x-www-form-urlencoded") ?? auth_fail(400, "Failed to fetch OAuth2 token.")?
+    req = http.ClientRequest.with_header(move req, "Accept", "application/json") ?? auth_fail(400, "Failed to fetch OAuth2 token.")?
+    req = http.ClientRequest.with_bytes_body(move req, std.bytes.of_str(encode_query(form)))
+    let res = http.Client.execute(http.ClientRequest.with_max_response_bytes(move req, 1048576)) ?? auth_fail(400, "Failed to fetch OAuth2 token.")?
+    let reply = Json.parse_bytes(res.body) ?? auth_fail(400, "Failed to fetch OAuth2 token.")?
+    let token = reply.text("access_token") ?? ""
+    if res.status != 200 || token == "" { return auth_fail(400, "Failed to fetch OAuth2 token.")? }
+    let person = fetch_person(p, token)?
+    let (a, fresh) = link_safely(g, r, name, person)?
+    let meta = Json.object().with("id", Json.str(person.id)).with("name", Json.str(person.name)).with("username", Json.str(person.username)).with("email", Json.str(if person.email != "" { person.email } else { person.claimed })).with("avatarURL", Json.str(person.avatar)).with("avatarUrl", Json.str(person.avatar))
+        .with("rawUser", person.raw).with("accessToken", Json.str(token)).with("refreshToken", Json.str(reply.text("refresh_token") ?? "")).with("isNew", .Bool(fresh))
+    if reply.num("expires_in") is .Some(n) { meta.set("expiry", Json.str(stamp(now_ms() + (n * 1000.0).to_i64()))) } else { meta.set("expiry", Json.str("")) }
+    signed_in(g, a, r, "oauth2", meta)?
+}
+
+priv fn link_safely(g: Group, r: AuthRequest, provider: str, p: Person) -> (Account, bool) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError, sql.Error, std.os.Errno } {
+    let seen: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let tries: u64 = 0
+    loop {
+        return try { link_once(g, r, provider, p, seen)? } catch { e => { if try_again(seen, mut tries) { continue }; fail e } }
+    }
+}
+
+priv fn link_once(g: Group, r: AuthRequest, provider: str, p: Person, seen: std.sync.Atomic<bool>) -> (Account, bool) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError, sql.Error, std.os.Errno } {
+    provide { NoteConflicts(seen) } { sql.tx_with(write_mode()) { mut t => provide { sql.InTx(t.id()) } { link_person(g, r, provider, p)? } }? }
+}
+
+/// Finds or creates the account of a person, and remembers the login. The second result says whether it is new.
+/// An address opens no administrator's account: they have to sign in first, and link the other site then.
+priv fn link_person(g: Group, r: AuthRequest, provider: str, p: Person) -> (Account, bool) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError, sql.Error, std.os.Errno } {
+    let linked = sql.scalar_opt<str>("SELECT account FROM pbvex_logins WHERE grp = ?1 AND provider = ?2 AND provider_id = ?3", [sql.text(g.id), sql.text(provider), sql.text(p.id)])?
+    let signed = r.who.group == g.id && r.who.id != ""
+    let found: Option<Account> = .None
+    if linked is .Some(id) {
+        found = find_account(g.id, id)?
+        if found is .None {
+            // The account was deleted while somebody linked the login to it.
+            write_sql("DELETE FROM pbvex_logins WHERE grp = ?1 AND provider = ?2 AND provider_id = ?3", [sql.text(g.id), sql.text(provider), sql.text(p.id)])?
+            linked = .None
+        }
+    }
+    if linked is .None { if signed { found = find_account(g.id, r.who.id)? } else if g.id != ADMINS_ID { found = find_by_email(g.id, p.email)? } }
+    let fresh = found is .None
+    let a: Account = if found is .Some(x) { x.clone() } else {
+        if !sign_up_open(g) { return auth_fail(400, "Failed to authenticate.")? }
+        let body: Json = if r.body.get("createData") is .Some(d) { d.to_owned() } else { Json.object() }
+        if !(body is .Obj(_)) { body = Json.object() }
+        if (body.text("email") ?? "") == "" { body.set("email", Json.str(if p.email != "" { p.email } else { p.claimed })) }
+        let secret = random_hex(24)?
+        body.set("password", Json.str(secret))
+        body.set("passwordConfirm", Json.str(secret))
+        let mapped = if g.option("oauth2").get("mappedFields") is .Some(m) { m.to_owned() } else { Json.object() }
+        for (key, value) in [("id", p.id.clone()), ("name", p.name.clone()), ("username", p.username.clone()), ("avatarURL", p.avatar.clone())] {
+            let field = mapped.text(key) ?? ""
+            if field == "" || field == "id" || value == "" || !(body.get(field) is .None) { continue }
+            // Somebody here may have the name that the person has there.
+            if strings(g.option("passwordAuth"), "identityFields").contains(field) && find_by_field(g.id, field, value, "")? is .Some(_) { continue }
+            body.set(field, Json.str(value))
+        }
+        create_account(g, body, false)?
+    }
+    let mine = signed && r.who.id == a.id
+    if mine && seal_of(a) != r.who.seal { return session_over()? }
+    let known = !(linked is .None)
+    if a.verified == 0 {
+        let was = a.clone()
+        // A login that is linked already belongs to the account's owner.
+        if !fresh && !known {
+            // Someone else may have made this account to wait for its owner, so nothing they set stays valid.
+            if !mine { a.set_password(random_hex(24)?)? }
+            write_sql("DELETE FROM pbvex_logins WHERE grp = ?1 AND account = ?2", [sql.text(g.id), sql.text(a.id)])?
+        }
+        if a.email == "" { a.email = p.email.clone() }
+        if p.email != "" && a.email == p.email { a.verified = 1 }
+        a.updated = stamp(now_ms())
+        // Something else changed the account just now, so what was found out about it no longer holds.
+        if !update_account(g.id, was, a)? { return auth_fail(400, "Failed to authenticate.")? }
+    }
+    if !known { write_sql("INSERT INTO pbvex_logins (grp, account, provider, provider_id) VALUES (?1, ?2, ?3, ?4)", [sql.text(g.id), sql.text(a.id), sql.text(provider), sql.text(p.id)])? }
+    (a, fresh)
+}

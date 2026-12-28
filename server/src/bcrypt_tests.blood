@@ -1,0 +1,15 @@
+namespace pbvex
+
+test "bcrypt agrees with other implementations" {
+    // From the test vectors of OpenBSD and Go.
+    assert password_ok("allmine", "$$2a$$10$$XajjQvNhvvRt5GSeFk1xFeyqRrsxkhBkUiQeg0dt.wU1qD4aFDcga")
+    assert !password_ok("allmin", "$$2a$$10$$XajjQvNhvvRt5GSeFk1xFeyqRrsxkhBkUiQeg0dt.wU1qD4aFDcga")
+    assert password_ok("U*U", "$$2a$$05$$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW")
+    assert !password_ok("", "")
+    provide { std.sys.Host } {
+        let h = hash_password("correct horse")?
+        assert h.len() == 60
+        assert password_ok("correct horse", h)
+        assert !password_ok("correct horsf", h)
+    }
+}

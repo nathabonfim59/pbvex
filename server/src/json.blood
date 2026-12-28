@@ -1,0 +1,261 @@
+/// The JSON values the PBVex protocol works with, and their canonical spelling.
+namespace pbvex
+
+/// A JSON value. Numbers are doubles, as in JavaScript, and an object never repeats a key.
+@derive(Eq)
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(str),
+    Arr(Vec<Json>),
+    Obj(Vec<Member>),
+}
+
+@derive(Eq)
+pub struct Member {
+    pub key: str
+    pub value: Json
+}
+
+/// Input or a request that PBVex refuses, with a message that is safe to show.
+@derive(Eq, Show)
+pub struct Invalid {
+    pub message: str
+}
+
+pub const MAX_DEPTH: u64 = 128
+
+pub fn Json.str(text: str) -> Json { .Str(text.clone()) }
+pub fn Json.int(n: i64) -> Json { .Num(n.to_f64()) }
+pub fn Json.object() -> Json { .Obj([]) }
+
+/// Sets `key`, replacing an earlier value. Does nothing on a value that isn't an object.
+pub fn Json.set(mut j: Json, key: str, move value: Json) {
+    match move std.mem.replace(mut j, Json.Null) {
+        .Obj(members) => {
+            let at: Option<u64> = .None
+            for i in 0..members.len() {
+                if members[i].key == key { at = .Some(i) }
+            }
+            if at is .Some(i) {
+                members[i].value = move value
+            } else {
+                members.push(Member { key: key.clone(), value: move value })
+            }
+            j = .Obj(members)
+        },
+        other => { j = other },
+    }
+}
+
+/// `j` with `key` set, for building a value in one expression.
+pub fn Json.with(move j: Json, key: str, move value: Json) -> Json {
+    j.set(key, move value)
+    j
+}
+
+pub fn Json.get(j: Json, key: str) -> Option<view Json> from { j } {
+    match j {
+        .Obj(members) => {
+            for i in 0..members.len() {
+                if members[i].key == key { return .Some(members[i].value) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// The text at `key`, or `None` when it is absent or not text.
+pub fn Json.text(j: Json, key: str) -> Option<str> {
+    if j.get(key) is .Some(.Str(s)) { .Some(s.clone()) } else { .None }
+}
+
+pub fn Json.num(j: Json, key: str) -> Option<f64> {
+    if j.get(key) is .Some(.Num(n)) { .Some(n) } else { .None }
+}
+
+/// How many members an object has or items an array has; 0 for anything else.
+pub fn Json.size(j: Json) -> u64 {
+    match j {
+        .Obj(m) => m.len(),
+        .Arr(a) => a.len(),
+        _ => 0,
+    }
+}
+
+pub fn Json.parse(text: str) -> Json fails { Invalid } { Json.parse_bytes(std.bytes.of_str(text))? }
+
+pub fn Json.parse_bytes(bytes: [u8]) -> Json fails { Invalid } {
+    try {
+        let p = std.json.Pull.new(bytes)
+        let kind = p.next_doc()?
+        let .Some(k) = kind else { fail Invalid { message: "empty JSON" } }
+        let out = read_json(mut p, k, 0)?
+        if p.next_doc()? is .Some(_) { fail Invalid { message: "extra data after JSON" } }
+        out
+    } catch {
+        std.json.Bad { .. } => fail Invalid { message: "invalid JSON" },
+        Invalid { message } => fail Invalid { message },
+    }
+}
+
+priv fn read_json(mut p: std.json.Pull, kind: std.json.Kind, depth: u64) -> Json fails { Invalid, std.json.Bad } {
+    // The wire limit is 128; envelopes add a few levels around a wire value.
+    if depth > MAX_DEPTH + 16 { fail Invalid { message: "JSON is nested too deeply" } }
+    match kind {
+        .Null => {
+            p.read_null()?
+            .Null
+        },
+        .Bool => .Bool(p.read_bool()?),
+        .Number => .Num(p.read_f64()?),
+        .Str => .Str(p.read_str()?),
+        .Array => {
+            p.enter_array()?
+            let items: Vec<Json> = []
+            while p.next_elem_kind()? is .Some(k) { items.push(read_json(mut p, k, depth + 1)?) }
+            .Arr(items)
+        },
+        .Object => {
+            p.enter_object()?
+            let members: Vec<Member> = []
+            let seen: Map<str, u64> = Map.new()
+            let scratch = std.bytes.Bytes.new()
+            loop {
+                let key = match p.next_field_key_bytes(mut scratch)? {
+                    .Some(raw) => std.text.from_utf8_slice(raw) ?? fail Invalid { message: "invalid JSON" },
+                    .None => break,
+                }
+                let k = p.peek_kind()?
+                let value = read_json(mut p, k, depth + 1)?
+                if seen.lookup(key) is .Some(at) {
+                    members[at].value = move value
+                } else {
+                    seen.insert(key.clone(), members.len())
+                    members.push(Member { key, value })
+                }
+            }
+            .Obj(members)
+        },
+    }
+}
+
+/// The JSON text of a value, members in their own order.
+pub fn Json.encode(j: Json) -> str {
+    let out = std.bytes.Bytes.new()
+    write_json(j, false, false, mut out)
+    out.to_str() ?? ""
+}
+
+/// The canonical text: object keys sorted, `-0` written `0`, numbers as `JSON.stringify` spells them.
+pub fn Json.canonical(j: Json) -> str {
+    let out = std.bytes.Bytes.new()
+    write_json(j, true, false, mut out)
+    out.to_str() ?? ""
+}
+
+/// The canonical text with `<`, `>` and `&` escaped, which sort keys in existing databases use.
+pub fn Json.canonical_html(j: Json) -> str {
+    let out = std.bytes.Bytes.new()
+    write_json(j, true, true, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn write_json(j: Json, sorted: bool, html: bool, mut out: std.bytes.Bytes) {
+    match j {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Num(n) => out.push_str(if n == 0.0 { "0" } else { ps.number_text(n) }),
+        .Str(s) => write_json_str(s, html, mut out),
+        .Arr(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_json(items[i], sorted, html, mut out)
+            }
+            out.push_byte(']')
+        },
+        .Obj(members) => {
+            let order: Vec<u64> = []
+            for i in 0..members.len() { order.push(i) }
+            if sorted { order.sort_by({ (a: u64, b: u64) -> Ordering => members[a].key.cmp(members[b].key) }) }
+            out.push_byte('{')
+            for i in 0..order.len() {
+                if i > 0 { out.push_byte(',') }
+                write_json_str(members[order[i]].key, html, mut out)
+                out.push_byte(':')
+                write_json(members[order[i]].value, sorted, html, mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Text as Go's encoder writes it with HTML escaping off, which stored hashes depend on: short
+/// escapes for the usual controls, and U+2028 and U+2029 escaped.
+priv fn write_json_str(s: str, html: bool, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        let wide = c == 0xE2 && i + 2 < n && s.byte(i + 1) == 0x80 && (s.byte(i + 2) == 0xA8 || s.byte(i + 2) == 0xA9)
+        if c >= 0x20 && c != '"' && c != '\\' && !wide && !(html && (c == '<' || c == '>' || c == '&')) {
+            i += 1
+            continue
+        }
+        if i > start { out.push_str(s[start..i]) }
+        if wide {
+            out.push_str(if s.byte(i + 2) == 0xA8 { "\\u2028" } else { "\\u2029" })
+            i += 3
+        } else {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                8 => out.push_str("\\b"),
+                9 => out.push_str("\\t"),
+                10 => out.push_str("\\n"),
+                12 => out.push_str("\\f"),
+                13 => out.push_str("\\r"),
+                _ => {
+                    out.push_str("\\u00")
+                    out.push_byte(std.enc.hex_digit_lower((c >> 4).to_u64()))
+                    out.push_byte(std.enc.hex_digit_lower((c & 15).to_u64()))
+                },
+            }
+            i += 1
+        }
+        start = i
+    }
+    if n > start { out.push_str(s[start..n]) }
+    out.push_byte('"')
+}
+
+/// Lowercase hexadecimal text.
+pub fn hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    for i in 0..bytes.len {
+        out.push_byte(std.enc.hex_digit_lower((bytes[i] >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((bytes[i] & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str { hex(std.crypto.sha256(bytes)) }
+
+/// Unpadded URL-safe base64, the spelling of ids, cursors and secrets.
+pub fn b64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+pub fn b64url_decode(text: str) -> Option<Vec<u8>> {
+    let out = std.enc.base64_decode_vec(std.bytes.of_str(text), .UrlNoPad) ?? return .None
+    if b64url(out) == text { .Some(out) } else { .None }
+}
+
+/// Standard padded base64, refusing any other spelling of the same bytes.
+pub fn b64_decode(text: str) -> Option<Vec<u8>> {
+    let out = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? return .None
+    if std.enc.base64_str(out, .Standard) == text { .Some(out) } else { .None }
+}

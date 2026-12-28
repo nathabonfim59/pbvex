@@ -1,0 +1,166 @@
+/// Images: checking what is uploaded, and making the smaller variants that a field declares.
+namespace pbvex
+
+priv const MAX_IMAGE_SIDE: u32 = 16384
+priv const MAX_IMAGE_PIXELS: u64 = 32000000
+priv const MAX_THUMB_SIDE: u64 = 4096
+priv const MAX_THUMB_PIXELS: u64 = 16777216
+
+priv fn wrong<T>(message: str) -> T fails { FileError } { fail FileError { code: "invalid_content", message: message.clone() } }
+
+priv fn has_head(data: [u8], head: [u8]) -> bool {
+    if data.len() < head.len() { return false }
+    for i in 0..head.len() { if data[i] != head[i] { return false } }
+    true
+}
+
+/// The image type that the bytes really are, or empty.
+priv fn image_type(data: [u8]) -> str {
+    if has_head(data, [0x89, 'P', 'N', 'G', 13, 10, 26, 10]) { return "image/png" }
+    if has_head(data, [0xff, 0xd8, 0xff]) { return "image/jpeg" }
+    if has_head(data, ['G', 'I', 'F', '8']) { return "image/gif" }
+    if has_head(data, ['R', 'I', 'F', 'F']) && data.len() > 12 && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P' { return "image/webp" }
+    ""
+}
+
+/// Checks an upload against the image policy of its field, and returns its type and details.
+pub fn inspect_image(data: [u8], policy: Json) -> (str, Json) fails { FileError } {
+    let kind = image_type(data)
+    if kind == "" || !strings(policy, "mimeTypes").contains(kind) { return wrong("uploaded bytes are not an allowed image")? }
+    let caps = image.Caps { max_pixels: MAX_IMAGE_PIXELS }
+    if image.probe(data, caps) is .Some(h) {
+        if h.w > MAX_IMAGE_SIDE || h.h > MAX_IMAGE_SIDE { return wrong("uploaded image dimensions exceed the allowed limit")? }
+    }
+    let picture = image.decode(data, caps) catch {
+        image.Error.PixelLimit { .. } => wrong("uploaded image dimensions exceed the allowed limit")?,
+        _ => wrong("uploaded image could not be decoded")?,
+    }
+    if picture.w == 0 || picture.h == 0 { return wrong("uploaded image could not be decoded")? }
+    if picture.w > MAX_IMAGE_SIDE || picture.h > MAX_IMAGE_SIDE { return wrong("uploaded image dimensions exceed the allowed limit")? }
+    let thumbs = strings(policy, "thumbs")
+    for size in thumbs {
+        let t = Thumb.parse(size) ?? wrong("invalid image thumb \"$size\"")?
+        let (w, h) = t.dimensions(picture.w.to_u64(), picture.h.to_u64())
+        if w > MAX_THUMB_SIDE || h > MAX_THUMB_SIDE || w * h > MAX_THUMB_PIXELS { return wrong("image aspect ratio makes thumb \"$size\" exceed the allowed dimensions")? }
+    }
+    let ext: str = match kind { "image/gif" => "gif", "image/jpeg" => "jpg", "image/png" => "png", _ => "webp" }
+    let details = Json.object().with("kind", Json.str("image")).with("extension", Json.str(ext)).with("width", Json.int(picture.w.to_i64())).with("height", Json.int(picture.h.to_i64()))
+        .with("thumbs", list_of(thumbs)).with("mimeTypes", list_of(strings(policy, "mimeTypes")))
+    (kind, details)
+}
+
+/// The strings of a list member.
+pub fn strings(j: Json, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if j.get(key) is .Some(.Arr(items)) { for x in items { if x is .Str(s) { out.push(s.clone()) } } }
+    out
+}
+
+pub fn list_of(items: Vec<str>) -> Json {
+    let out: Vec<Json> = []
+    for s in items { out.push(Json.str(s)) }
+    .Arr(out)
+}
+
+/// The box a variant asks for, with a missing side worked out.
+priv fn Thumb.dimensions(t: Thumb, w: u64, h: u64) -> (u64, u64) {
+    if t.width == 0 { ((w * t.height + h - 1) / h, t.height) } else if t.height == 0 { (t.width, (h * t.width + w - 1) / w) } else { (t.width, t.height) }
+}
+
+/// Makes a variant of an image. JPEG and GIF keep their type, and everything else becomes PNG.
+pub fn make_thumb(data: [u8], size: str) -> Vec<u8> fails { FileError } {
+    let t = Thumb.parse(size) ?? wrong("invalid image thumb")?
+    let kind = image_type(data)
+    let source = image.decode(data, image.Caps { max_pixels: MAX_IMAGE_PIXELS }) ?? wrong("the stored image could not be decoded")?
+    if kind == "image/jpeg" { source = upright(source, jpeg_orientation(data)) }
+    let (w, h) = (source.w.to_u64(), source.h.to_u64())
+    let (box_w, box_h) = t.dimensions(w, h)
+    // Whether the width decides the scale. A fitted image is inside the box, and a filled one covers it.
+    let by_width = (box_w * h <= box_h * w) == (t.mode == 'f')
+    let (sw, sh): (u64, u64) = if by_width { (box_w, std.num.max((h * box_w + w / 2) / w, 1)) } else { (std.num.max((w * box_h + h / 2) / h, 1), box_h) }
+    let small: image.Image = if t.mode == 'f' && w <= box_w && h <= box_h { source.clone() } else { image.resize(source, sw.to_u32(), sh.to_u32()) ?? wrong("the image could not be resized")? }
+    if t.mode != 'f' { small = crop(small, box_w, box_h, t.mode) }
+    let out = match kind {
+        "image/jpeg" => try image.jpeg_encode(small, 95),
+        "image/gif" => try image.gif_encode(small),
+        _ => try image.png_encode(small),
+    }
+    if out is .Ok(bytes) { return bytes }
+    wrong("the image could not be encoded")?
+}
+
+/// The type that `make_thumb` gives a variant.
+pub fn thumb_type(original: str) -> str { if original == "image/jpeg" || original == "image/gif" { original.clone() } else { "image/png" } }
+
+/// Cuts a box out of an image: the middle, or the top or bottom part.
+priv fn crop(source: image.Image, max_w: u64, max_h: u64, from: u8) -> image.Image {
+    let (sw, sh) = (source.w.to_u64(), source.h.to_u64())
+    let (w, h) = (std.num.min(max_w, sw), std.num.min(max_h, sh))
+    if w == sw && h == sh { return source.clone() }
+    let x0 = (sw - w) / 2
+    let y0 = match from { 't' => 0u64, 'b' => sh - h, _ => (sh - h) / 2 }
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in y0..y0 + h {
+        let at = (y * sw + x0) * 4
+        for i in at..at + w * 4 { out.push(source.pixels[i]) }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out }
+}
+
+/// The orientation that a camera recorded, from 1 to 8.
+priv fn jpeg_orientation(d: [u8]) -> u16 {
+    let at: u64 = 2
+    while at + 10 < d.len() {
+        if d[at] != 0xff { return 1 }
+        let marker = d[at + 1]
+        let size = d[at + 2].to_u64() * 256 + d[at + 3].to_u64()
+        if marker == 0xda || size < 2 { return 1 }
+        let end = std.num.min(at + 2 + size, d.len())
+        if marker == 0xe1 && end > at + 18 && d[at + 4] == 'E' && d[at + 5] == 'x' && d[at + 6] == 'i' && d[at + 7] == 'f' { return tiff_orientation(d, at + 10, end) }
+        at = at + 2 + size
+    }
+    1
+}
+
+priv fn short(d: [u8], i: u64, end: u64, little: bool) -> u64 {
+    if i + 2 > end { return 0 }
+    let (a, b) = (d[i].to_u64(), d[i + 1].to_u64())
+    if little { a + b * 256 } else { a * 256 + b }
+}
+
+priv fn tiff_orientation(d: [u8], base: u64, end: u64) -> u16 {
+    let little = d[base] == 'I'
+    let entries = base + (if little { short(d, base + 4, end, little) + short(d, base + 6, end, little) * 65536 } else { short(d, base + 4, end, little) * 65536 + short(d, base + 6, end, little) })
+    for n in 0..std.num.min(short(d, entries, end, little), 256) {
+        let e = entries + 2 + n * 12
+        if short(d, e, end, little) == 0x112 {
+            let v = short(d, e + 8, end, little)
+            return if v >= 1 && v <= 8 { v.to_u16() } else { 1 }
+        }
+    }
+    1
+}
+
+priv fn upright(source: image.Image, orientation: u16) -> image.Image {
+    if orientation <= 1 { return source.clone() }
+    let (w, h) = (source.w.to_u64(), source.h.to_u64())
+    let turned = orientation >= 5
+    let (ow, oh): (u64, u64) = if turned { (h, w) } else { (w, h) }
+    let out: Vec<u8> = Vec.with_capacity(ow * oh * 4)
+    for y in 0..oh {
+        for x in 0..ow {
+            let (sx, sy): (u64, u64) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                _ => (w - 1 - y, x),
+            }
+            let at = (sy * w + sx) * 4
+            for i in at..at + 4 { out.push(source.pixels[i]) }
+        }
+    }
+    image.Image { w: ow.to_u32(), h: oh.to_u32(), pixels: out }
+}

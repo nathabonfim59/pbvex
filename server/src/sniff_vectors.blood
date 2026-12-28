@@ -1,0 +1,11 @@
+/// Prints the detected type of each file named in the list file that is the first argument.
+namespace pbvex.sniffing
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let out = ""
+        for path in std.sys.Fs.read_text(std.os.args()[0])?.lines() { if path != "" { out.push("${pbvex.sniff(std.sys.Fs.read(path)?)}\n") } }
+        std.sys.Stdio.write_out(out)?
+        0
+    }
+}

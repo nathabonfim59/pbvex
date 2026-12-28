@@ -1,0 +1,999 @@
+/// The deployment manifest: what a client uploads next to its bundle.
+namespace pbvex
+
+pub const MAX_UPLOAD_BYTES: u64 = 67108864
+priv const MAX_LIMIT_BYTES: f64 = 16777216.0
+
+pub struct Route {
+    pub method: str
+    pub path: str
+    pub prefix: str
+}
+
+pub struct Function {
+    pub name: str
+    /// `query`, `mutation`, `action` or `httpAction`.
+    pub kind: str
+    pub public: bool
+    pub module: str
+    pub export: str
+    pub args: Option<Json>
+    pub returns: Option<Json>
+    pub route: Option<Route>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub upload_bytes: u64
+    pub args_bytes: u64
+    pub return_bytes: u64
+    pub timeout_ms: u64
+}
+
+pub struct CronJob {
+    pub name: str
+    pub schedule: Cron
+    pub function: str
+    pub args: Json
+}
+
+pub struct EmailTemplate {
+    pub name: str
+    pub subject: str
+    pub text: str
+    pub html: str
+}
+
+pub struct Migration {
+    pub id: str
+    pub table: str
+    pub from: Json
+    pub to: Json
+    pub source_hash: str
+    pub target_hash: str
+    pub checksum: str
+    pub json: Json
+}
+
+/// One mounted component. Its data is kept apart from the app's and from other mounts of the same component.
+pub struct Mount {
+    pub path: str
+    pub space: str
+    pub component: str
+    /// The arguments given at the mount, or `None` when it has none.
+    pub args: Option<Json>
+    pub args_validator: Option<Json>
+    pub env: Json
+    pub schema: Json
+    pub modules: Vec<str>
+}
+
+pub struct Manifest {
+    pub id: str
+    pub functions: Vec<Function>
+    pub limits: Limits
+    /// The app's schema, or an object without tables.
+    pub schema: Json
+    pub mounts: Vec<Mount>
+    pub emails: Vec<EmailTemplate>
+    pub crons: Vec<CronJob>
+    pub migrations: Vec<Migration>
+    /// The manifest as it is stored and reported, without fields the protocol doesn't know.
+    pub json: Json
+}
+
+priv fn refuse<T>(message: str) -> T fails { Invalid } { fail Invalid { message: message.clone() } }
+
+priv fn only_keys(j: Json, allowed: [str]) -> bool {
+    let .Obj(members) = j else { return false }
+    for m in members {
+        let known = false
+        for i in 0..allowed.len {
+            if allowed[i] == m.key { known = true }
+        }
+        if !known { return false }
+    }
+    true
+}
+
+/// The value at `key`, with an absent member and `null` both as `None`.
+priv fn present(j: Json, key: str) -> Option<Json> {
+    if j.get(key) is .Some(v) {
+        if v is .Null { .None } else { .Some(v.to_owned()) }
+    } else { .None }
+}
+
+/// Text that starts with a lowercase letter and holds at most 64 of `a-z`, `0-9`, `_` and `-`.
+priv fn slug_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 || s.byte(0) < 'a' || s.byte(0) > 'z' { return false }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+pub fn sha256_ok(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn path_chars_ok(s: str, from: u64) -> bool {
+    for i in from..s.len() {
+        let c = s.byte(i)
+        let word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !word && c != '.' && c != '_' && c != '/' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn module_path_ok(s: str) -> bool {
+    s.len() > 0 && s.len() <= 4096 && !s.starts_with("/") && !s.contains("..") && path_chars_ok(s, 0)
+}
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn export_ok(s: str) -> bool { s == "default" || safe_identifier(s) }
+
+/// Whether every object key in `j` is a safe field name.
+priv fn plain_json_ok(j: Json, depth: u64) -> bool {
+    if depth > MAX_DEPTH { return false }
+    match j {
+        .Arr(items) => {
+            for x in items { if !plain_json_ok(x, depth + 1) { return false } }
+            true
+        },
+        .Obj(members) => {
+            for m in members { if !safe_wire_key(m.key) || !plain_json_ok(m.value, depth + 1) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+
+/// The names the server keeps for its own tables.
+pub fn reserved_table(name: str) -> bool {
+    let low = lower(name)
+    if low.starts_with("pbvex_cmp_") { return true }
+    let bare: str = if low.starts_with("_") { low[1..low.len()].clone() } else { low.clone() }
+    for n in ["pbvex_deployments", "pbvex_functions", "pbvex_schemastate", "pbvex_jobs", "pbvex_components", "pbvex_storage_files", "pbvex_storage_tokens", "pbvex_storage_keyring", "pbvex_migration_history"] {
+        if bare == n { return true }
+    }
+    false
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn Manifest.parse(j: Json) -> Manifest fails { Invalid } {
+    if !(j is .Obj(_)) { return refuse("manifest must be a JSON object")? }
+    if (j.text("protocolVersion") ?? "") != "v1" { return refuse("protocolVersion must be \"v1\"")? }
+    let id = j.text("deploymentId") ?? ""
+    if !safe_identifier(id) { return refuse("invalid deploymentId")? }
+    let out = Json.object().with("protocolVersion", Json.str("v1")).with("deploymentId", Json.str(id))
+
+    let functions = parse_functions(present(j, "functions"))?
+    if functions.len() > 0 {
+        let list: Vec<Json> = []
+        for f in functions { list.push(function_json(f)) }
+        out.set("functions", .Arr(list))
+    }
+    let mounts: Vec<Mount> = []
+    if present(j, "components") is .Some(c) {
+        let graph = parse_components(c)?
+        mounts = graph.mounts
+        if !(graph.json is .Null) { out.set("components", graph.json) }
+        check_function_mounts(functions, mounts)?
+    }
+    let limits = Limits { upload_bytes: MAX_UPLOAD_BYTES, args_bytes: 1048576, return_bytes: 1048576, timeout_ms: 30000 }
+    let cron_bytes = limits.args_bytes
+    if present(j, "config") is .Some(c) {
+        let config = parse_config(c)?
+        if !(config is .Null) {
+            // A limit that is absent or zero means the default, except that a zero argument limit admits no cron arguments.
+            limits.upload_bytes = limit_of(config, "maxUploadBytes", limits.upload_bytes)
+            limits.args_bytes = limit_of(config, "maxFunctionArgsBytes", limits.args_bytes)
+            limits.return_bytes = limit_of(config, "maxReturnValueBytes", limits.return_bytes)
+            limits.timeout_ms = limit_of(config, "defaultRequestTimeoutMs", limits.timeout_ms)
+            cron_bytes = if c.get("maxFunctionArgsBytes") is .Some(.Num(n)) { n.to_u64() } else { cron_bytes }
+            out.set("config", config)
+        }
+    }
+    let schema = Json.object().with("tables", .Arr([]))
+    if j.get("schema") is .Some(s) {
+        parse_schema(s) catch { Invalid { message } => fail Invalid { message: "schema is invalid: $message" } }
+        schema = s.to_owned()
+        out.set("schema", s.to_owned())
+    }
+    let emails: Vec<EmailTemplate> = []
+    if present(j, "emailTemplates") is .Some(e) {
+        emails = parse_emails(e)?
+        out.set("emailTemplates", emails_json(e.text("sha256") ?? "", emails))
+    }
+    let crons = parse_crons(present(j, "cronJobs"), functions, cron_bytes)?
+    if crons.len() > 0 {
+        let list: Vec<Json> = []
+        if j.get("cronJobs") is .Some(.Arr(jobs)) {
+            for x in jobs {
+                let args: Json = present(x, "args") ?? Json.Null
+                list.push(Json.object().with("name", Json.str(x.text("name") ?? "")).with("schedule", Json.str(x.text("schedule") ?? "")).with("functionName", Json.str(x.text("functionName") ?? "")).with("args", args))
+            }
+        }
+        out.set("cronJobs", .Arr(list))
+    }
+    let migrations = parse_migrations(present(j, "migrations"), schema)?
+    if migrations.len() > 0 {
+        let list: Vec<Json> = []
+        for m in migrations { list.push(m.json.clone()) }
+        out.set("migrations", .Arr(list))
+    }
+    check_function_ids(functions, schema, mounts) catch { Invalid { message } => fail Invalid { message: "schema is invalid: $message" } }
+    Manifest { id, functions, limits, schema, mounts, emails, crons, migrations, json: out }
+}
+
+pub fn Manifest.function(m: Manifest, name: str) -> Option<view Function> from { m } {
+    for i in 0..m.functions.len() {
+        if m.functions[i].name == name { return .Some(m.functions[i]) }
+    }
+    .None
+}
+
+/// The mount that owns a module: the deepest one whose path the module is under.
+pub fn Manifest.mount_of(m: Manifest, module: str) -> Option<view Mount> from { m } {
+    if mount_index(m.mounts, module) is .Some(i) { .Some(m.mounts[i]) } else { .None }
+}
+
+priv fn mount_index(mounts: Vec<Mount>, module: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let depth: u64 = 0
+    for i in 0..mounts.len() {
+        if mounts[i].path.len() > depth && module.starts_with("pbvex/components/${mounts[i].path}/") {
+            best = .Some(i)
+            depth = mounts[i].path.len()
+        }
+    }
+    best
+}
+
+// --- functions ---
+
+priv fn parse_functions(list: Option<Json>) -> Vec<Function> fails { Invalid } {
+    let .Some(j) = list else { return [] }
+    let .Arr(items) = j else { return refuse("functions must be an array")? }
+    let out: Vec<Function> = []
+    let names: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let f = parse_function(items[i], i)?
+        if !names.insert(f.name.clone()) { return refuse("function[$i] name is duplicate")? }
+        out.push(f)
+    }
+    out
+}
+
+priv fn parse_function(j: Json, i: u64) -> Function fails { Invalid } {
+    if !(j is .Obj(_)) { return refuse("function[$i] must be an object")? }
+    let name = j.text("name") ?? ""
+    if !safe_identifier(name) { return refuse("function[$i] name is invalid")? }
+    let kind = j.text("type") ?? ""
+    if kind != "query" && kind != "mutation" && kind != "action" && kind != "httpAction" { return refuse("function[$i] type is invalid")? }
+    let visibility = j.text("visibility") ?? ""
+    if visibility != "public" && visibility != "internal" { return refuse("function[$i] visibility must be public or internal")? }
+    if kind == "httpAction" && visibility != "public" { return refuse("function[$i] httpAction visibility must be public")? }
+    let module = j.text("modulePath") ?? ""
+    if !module_path_ok(module) { return refuse("function[$i] modulePath is invalid")? }
+    let export = j.text("exportName") ?? ""
+    if !export_ok(export) { return refuse("function[$i] exportName is invalid")? }
+    let args = present(j, "args")
+    if args is .Some(v) { if !plain_json_ok(v, 0) || !descriptor_ok(v) { return refuse("function[$i] args must be a validator")? } }
+    let returns = present(j, "returns")
+    if returns is .Some(v) { if !plain_json_ok(v, 0) || !descriptor_ok(v) { return refuse("function[$i] returns must be a validator")? } }
+    let route: Option<Route> = .None
+    if j.get("route") is .Some(r) { route = .Some(parse_route(r, i)?) }
+    if kind == "httpAction" && route is .None { return refuse("function[$i] httpAction requires route")? }
+    if kind != "httpAction" && route is .Some(_) { return refuse("function[$i] route is only valid for httpAction")? }
+    Function { name, kind, public: visibility == "public", module, export, args, returns, route }
+}
+
+priv fn parse_route(j: Json, i: u64) -> Route fails { Invalid } {
+    if !(j is .Obj(_)) { return refuse("function[$i] route must be an object")? }
+    if !only_keys(j, ["method", "path", "pathPrefix"]) { return refuse("function[$i] route has unknown fields")? }
+    let method = j.text("method") ?? ""
+    if method != "GET" && method != "POST" && method != "PUT" && method != "PATCH" && method != "DELETE" { return refuse("function[$i] route method is invalid")? }
+    let has_path = j.get("path") is .Some(_)
+    let has_prefix = j.get("pathPrefix") is .Some(_)
+    if has_path && j.text("path") is .None { return refuse("function[$i] route path must be a string")? }
+    if has_prefix && j.text("pathPrefix") is .None { return refuse("function[$i] route pathPrefix must be a string")? }
+    if has_path == has_prefix { return refuse("function[$i] route must have exactly one of path or pathPrefix")? }
+    let path = j.text("path") ?? ""
+    let prefix = j.text("pathPrefix") ?? ""
+    if path == "" && prefix == "" { return refuse("function[$i] route path must not be empty")? }
+    if prefix != "" && !prefix.ends_with("/") { return refuse("function[$i] route pathPrefix must end with /")? }
+    if path.starts_with("/") || prefix.starts_with("/") { return refuse("function[$i] route path must be relative")? }
+    let whole: str = if path == "" { prefix.clone() } else { path.clone() }
+    match whole.split("/")[0] {
+        "call" | "realtime" | "deployments" | "jobs" | "storage" | "admin" => refuse("function[$i] route uses a reserved platform path")?,
+        _ => Route { method, path, prefix },
+    }
+}
+
+priv fn function_json(f: Function) -> Json {
+    let out = Json.object().with("name", Json.str(f.name)).with("type", Json.str(f.kind))
+        .with("visibility", Json.str(if f.public { "public" } else { "internal" }))
+        .with("modulePath", Json.str(f.module)).with("exportName", Json.str(f.export))
+    if f.args is .Some(v) { out.set("args", v.clone()) }
+    if f.returns is .Some(v) { out.set("returns", v.clone()) }
+    if f.route is .Some(r) {
+        let route = Json.object().with("method", Json.str(r.method))
+        if r.path != "" { route.set("path", Json.str(r.path)) } else { route.set("pathPrefix", Json.str(r.prefix)) }
+        out.set("route", route)
+    }
+    out
+}
+
+/// Every table that a function takes or returns ids of must exist in the schema it runs against.
+/// Checks that a bundle registers exactly the functions and migrations of its manifest.
+pub fn check_registrations(m: Manifest, found: Json) fails { Invalid } {
+    let functions = member_list(found, "functions")
+    for f in m.functions {
+        let got: Option<Json> = .None
+        for x in functions { if x.text("name") == .Some(f.name.clone()) { got = .Some(x.clone()) } }
+        let .Some(j) = got else { fail Invalid { message: "function \"${f.name}\" is not registered" } }
+        let same = try { function_json(parse_function(j, 0)?).canonical() == function_json(f).canonical() } catch { Invalid { .. } => false }
+        if !same { fail Invalid { message: "descriptor mismatch for \"${f.name}\"" } }
+    }
+    if functions.len() != m.functions.len() { fail Invalid { message: "bundle registered unexpected functions" } }
+    let migrations = member_list(found, "migrations")
+    for x in m.migrations {
+        let got: Option<Json> = .None
+        for y in migrations { if y.text("id") == .Some(x.id.clone()) { got = .Some(y.clone()) } }
+        let .Some(j) = got else { fail Invalid { message: "migration \"${x.id}\" is not registered" } }
+        if j.canonical() != x.json.canonical() { fail Invalid { message: "migration descriptor mismatch for \"${x.id}\"" } }
+    }
+    if migrations.len() != m.migrations.len() { fail Invalid { message: "bundle registered unexpected migrations" } }
+}
+
+pub fn member_list(j: Json, key: str) -> Vec<Json> {
+    let .Some(found) = j.get(key) else { return [] }
+    match found { .Arr(items) => items.clone(), _ => [] }
+}
+
+/// Checks the hashes that tie components and email templates to the bundle they were built with.
+priv fn check_content(m: Manifest, bundle: str, modules: Option<Json>) fails { Invalid } {
+    if m.json.get("emailTemplates") is .Some(e) {
+        let entries: Vec<Json> = member_list(e, "entries")
+        let want = json_hash(Json.object().with("bundleSha256", Json.str(bundle)).with("entries", .Arr(entries)))
+        if e.text("sha256") != .Some(want) { fail Invalid { message: "emailTemplates hash does not match bundle and entries" } }
+    }
+    let sources: Map<str, str> = Map.new()
+    if modules is .Some(list) {
+        let .Arr(items) = list else { fail Invalid { message: "modules must be an array" } }
+        if items.len() > 16384 { fail Invalid { message: "modules must be an array" } }
+        for i in 0..items.len() {
+            if !only_keys(items[i], ["path", "bytes"]) { fail Invalid { message: "modules[$i] must contain path and bytes" } }
+            let path = items[i].text("path") ?? ""
+            let data = b64_decode(items[i].text("bytes") ?? "?")
+            if !module_path_ok(path) || sources.contains(path) { fail Invalid { message: "modules[$i] is invalid" } }
+            let .Some(b) = data else { fail Invalid { message: "modules[$i] is invalid" } }
+            sources.insert(path, sha256_hex(b))
+        }
+    }
+    let .Some(graph) = m.json.get("components") else { return }
+    if sources.len() == 0 { fail Invalid { message: "modules are required when components are declared" } }
+    let definitions = member_list(graph, "definitions")
+    let declared: Set<str> = Set.new()
+    for mount in m.mounts {
+        for d in definitions {
+            if d.text("componentId") != .Some(mount.component.clone()) { continue }
+            for p in member_list(d, "modulePaths") {
+                let .Str(path) = p else { continue }
+                let full = "pbvex/components/${mount.path}/$path"
+                let got = sources.lookup(full)
+                let .Some(hash) = got else { fail Invalid { message: "module \"$full\" is missing from the upload" } }
+                let want: str = if d.get("moduleHashes") is .Some(h) { h.text(path) ?? "" } else { "" }
+                if hash != want { fail Invalid { message: "module \"$full\" hash mismatch" } }
+                let _ = declared.insert(full)
+            }
+        }
+    }
+    for path in sources.keys_view() {
+        if path.starts_with("pbvex/components/") && !declared.contains(path) { fail Invalid { message: "module \"$path\" is not declared by any component mount" } }
+    }
+    for d in definitions {
+        let id = d.text("componentId") ?? ""
+        let input = Json.object().with("modulePaths", .Arr(member_list(d, "modulePaths"))).with("dependencies", .Arr(member_list(d, "dependencies"))).with("bundleSha", Json.str(bundle))
+        for k in ["moduleHashes", "schema", "args", "env"] { if d.get(k) is .Some(v) { input.set(k, v.to_owned()) } }
+        if id != "def_${json_hash(input)}" { fail Invalid { message: "components.definitions componentId \"$id\": does not match content hash" } }
+    }
+}
+
+/// A deployment as the CLI sends it.
+pub struct Upload { pub manifest: Manifest, pub code: str, pub hash: str, pub size: u64 }
+
+/// Why an upload is refused: an error code of the protocol, and what is wrong.
+pub struct UploadError { pub code: str, pub message: str }
+
+pub fn Upload.parse(j: Json) -> Upload fails { UploadError } {
+    if !(j is .Obj(_)) { fail UploadError { code: "bad_request", message: "upload request must be an object" } }
+    let given: Json = present(j, "manifest") ?? Json.Null
+    let manifest = Manifest.parse(given) catch { Invalid { message } => fail UploadError { code: "invalid_manifest", message: "invalid manifest: $message" } }
+    let hash = j.text("sha256") ?? ""
+    let size = j.num("size") ?? -1.0
+    let bytes = b64_decode(j.text("bundle") ?? "?") ?? fail UploadError { code: "bad_request", message: "bundle must be a valid base64 string" }
+    if !sha256_ok(hash) { fail UploadError { code: "bad_request", message: "sha256 must be a lowercase hex SHA-256" } }
+    if !(size >= 0.0 && size <= MAX_UPLOAD_BYTES.to_f64()) || size != size.floor() { fail UploadError { code: "bad_request", message: "size must be a non-negative integer" } }
+    if bytes.len() != size.to_u64() { fail UploadError { code: "bad_request", message: "size mismatch: expected ${bytes.len()} bytes" } }
+    if sha256_hex(bytes) != hash { fail UploadError { code: "bundle_hash_mismatch", message: "sha256 does not match bundle bytes" } }
+    check_content(manifest, hash, present(j, "modules")) catch { Invalid { message } => fail UploadError { code: "invalid_manifest", message: message.clone() } }
+    if bytes.len() > manifest.limits.upload_bytes { fail UploadError { code: "invalid_function", message: "bundle exceeds configured maxUploadBytes" } }
+    let size = bytes.len()
+    let code = std.text.from_utf8(bytes) ?? fail UploadError { code: "invalid_function", message: "bundle is not UTF-8 text" }
+    Upload { manifest, code, hash, size }
+}
+
+priv fn check_function_ids(functions: Vec<Function>, schema: Json, mounts: Vec<Mount>) fails { Invalid } {
+    for f in functions {
+        let known: Set<str> = if mount_index(mounts, f.module) is .Some(i) { table_names(mounts[i].schema) } else { table_names(schema) }
+        let targets: Set<str> = Set.new()
+        if f.args is .Some(v) { id_targets(v, mut targets, 0) }
+        if f.returns is .Some(v) { id_targets(v, mut targets, 0) }
+        for t in targets.items_view() {
+            if !known.contains(t) { return refuse("function id validator targets unknown table")? }
+        }
+    }
+}
+
+// --- limits, emails and cron jobs ---
+
+priv fn limit_of(config: Json, key: str, fallback: u64) -> u64 {
+    let n = config.num(key) ?? 0.0
+    if n > 0.0 { n.to_u64() } else { fallback }
+}
+
+/// The stored form of `config`, or `Null` when it sets nothing.
+priv fn parse_config(j: Json) -> Json fails { Invalid } {
+    if !(j is .Obj(_)) { return refuse("config must be an object")? }
+    let any = false
+    let out = Json.object()
+    for p in [("httpPathPrefix", "/api/pbvex"), ("realtimePath", "/api/pbvex/realtime")] {
+        let value = ""
+        if j.get(p.0) is .Some(_) {
+            value = j.text(p.0) ?? refuse("config.${p.0} must be a string")?
+            if value != p.1 { return refuse("config.${p.0} is immutable; must be \"${p.1}\"")? }
+            any = true
+        }
+        out.set(p.0, Json.str(value))
+    }
+    let limits: Vec<(str, f64)> = [("maxUploadBytes", 67108864.0), ("maxFunctionArgsBytes", MAX_LIMIT_BYTES), ("maxReturnValueBytes", MAX_LIMIT_BYTES), ("defaultRequestTimeoutMs", 9007199254740992.0)]
+    for p in limits {
+        let value: f64 = 0.0
+        if j.get(p.0) is .Some(_) {
+            value = j.num(p.0) ?? -1.0
+            if !(value >= 0.0) || value > p.1 || value != value.floor() { return refuse("config.${p.0} must be an integer from 0 to ${p.1.to_u64()}")? }
+            any = true
+        }
+        out.set(p.0, .Num(value))
+    }
+    if any { out } else { Json.Null }
+}
+
+priv fn parse_emails(j: Json) -> Vec<EmailTemplate> fails { Invalid } {
+    if !(j is .Obj(_)) { return refuse("emailTemplates must be an object")? }
+    if !only_keys(j, ["sha256", "entries"]) { return refuse("unknown emailTemplates field")? }
+    if !sha256_ok(j.text("sha256") ?? "") { return refuse("invalid emailTemplates sha256")? }
+    let .Some(.Arr(items)) = j.get("entries") else { return refuse("invalid emailTemplates entries")? }
+    if items.len() > 64 { return refuse("invalid emailTemplates entries")? }
+    let out: Vec<EmailTemplate> = []
+    let total: u64 = 0
+    for t in items {
+        if !(t is .Obj(_)) { return refuse("invalid email template")? }
+        if !only_keys(t, ["name", "subject", "text", "html"]) { return refuse("unknown email template field")? }
+        let name = t.text("name") ?? ""
+        let subject = t.text("subject") ?? ""
+        let text = t.text("text") ?? ""
+        let html = t.text("html") ?? ""
+        if t.get("text") is .Some(_) && text == "" { return refuse("invalid email template text")? }
+        if t.get("html") is .Some(_) && html == "" { return refuse("invalid email template html")? }
+        if !slug_ok(name) { return refuse("invalid or duplicate email template name")? }
+        if subject == "" || subject.len() > 998 || subject.contains("\r") || subject.contains("\n") || (text == "" && html == "") { return refuse("invalid email template \"$name\"")? }
+        if out.len() > 0 && !text_before(out[out.len() - 1].name, name) { return refuse("email template entries must be sorted")? }
+        total += subject.len() + text.len() + html.len()
+        if total > 524288 { return refuse("email templates exceed size limit")? }
+        out.push(EmailTemplate { name, subject, text, html })
+    }
+    out
+}
+
+/// What the checksum of a deployment's email templates covers.
+pub fn emails_hash(bundle_sha: str, emails: Vec<EmailTemplate>) -> str {
+    let input = Json.object().with("bundleSha256", Json.str(bundle_sha)).with("entries", email_entries(emails))
+    sha256_hex(std.bytes.of_str(input.canonical()))
+}
+
+priv fn email_entries(emails: Vec<EmailTemplate>) -> Json {
+    let list: Vec<Json> = []
+    for e in emails {
+        let x = Json.object().with("name", Json.str(e.name)).with("subject", Json.str(e.subject))
+        if e.text != "" { x.set("text", Json.str(e.text)) }
+        if e.html != "" { x.set("html", Json.str(e.html)) }
+        list.push(x)
+    }
+    .Arr(list)
+}
+
+priv fn emails_json(sha: str, emails: Vec<EmailTemplate>) -> Json {
+    Json.object().with("sha256", Json.str(sha)).with("entries", email_entries(emails))
+}
+
+/// Whether `a` sorts before `b` by bytes.
+priv fn text_before(a: str, b: str) -> bool { a.cmp(b) is .Less }
+
+priv fn parse_crons(list: Option<Json>, functions: Vec<Function>, max_args: u64) -> Vec<CronJob> fails { Invalid } {
+    let .Some(j) = list else { return [] }
+    let .Arr(items) = j else { return refuse("cronJobs must be an array with at most 64 entries")? }
+    if items.len() > 64 { return refuse("cronJobs must be an array with at most 64 entries")? }
+    let out: Vec<CronJob> = []
+    for i in 0..items.len() {
+        let x = items[i].clone()
+        if !(x is .Obj(_)) || x.size() != 4 { return refuse("cron job[$i] must contain name, schedule, functionName and args")? }
+        let name = x.text("name") ?? ""
+        if !slug_ok(name) { return refuse("cron job[$i] name is invalid")? }
+        let text = x.text("schedule") ?? ""
+        if text.len() == 0 || text.len() > 128 { return refuse("cron job[$i] schedule is invalid")? }
+        let schedule = Cron.parse(text) ?? refuse("cron job[$i] schedule is invalid")?
+        let target = x.text("functionName") ?? ""
+        let validator: Option<Json> = .None
+        let found = false
+        for f in functions {
+            if f.name == target && (f.kind == "mutation" || f.kind == "action") {
+                found = true
+                if f.args is .Some(v) { validator = .Some(v.clone()) }
+            }
+        }
+        if !found { return refuse("cron job[$i] target must be a deployed mutation or action")? }
+        let args: Json = present(x, "args") ?? Json.Null
+        if !plain_json_ok(args, 0) { return refuse("cron job[$i] args must be a valid PBVex wire value")? }
+        if args.canonical().len() > max_args { return refuse("cron job[$i] args exceed maxFunctionArgsBytes")? }
+        if validator is .Some(v) {
+            provide { AnyId } {
+                if !value_ok(v, args) { return refuse("cron job[$i] args do not match the target validator")? }
+            }
+        }
+        if out.len() > 0 && !text_before(out[out.len() - 1].name, name) { return refuse("cronJobs entries must be sorted by name")? }
+        out.push(CronJob { name, schedule, function: target, args })
+    }
+    out
+}
+
+// --- schema ---
+
+/// The tables of a schema by name.
+pub fn table_names(schema: Json) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if schema.get("tables") is .Some(.Arr(tables)) {
+        for t in tables { if t.text("tableName") is .Some(n) { out.insert(n) } }
+    }
+    out
+}
+
+/// One table of a schema: `tableName`, `fields` and `indexes`.
+pub fn schema_table(schema: Json, name: str) -> Option<view Json> from { schema } {
+    let .Some(list) = schema.get("tables") else { return .None }
+    match list {
+        .Arr(tables) => {
+            for i in 0..tables.len() {
+                if (tables[i].text("tableName") ?? "") == name { return .Some(tables[i]) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_schema(j: Json) fails { Invalid } {
+    if !(j is .Obj(_)) { return refuse("schema must be an object")? }
+    if !only_keys(j, ["tables"]) { return refuse("schema has unknown fields")? }
+    let .Some(.Arr(tables)) = j.get("tables") else { return refuse("schema.tables must be an array")? }
+    if tables.len() > 64 { return refuse("schema has too many tables")? }
+    let names: Set<str> = Set.new()
+    let targets: Set<str> = Set.new()
+    let nodes: u64 = 0
+    for i in 0..tables.len() {
+        let t = tables[i].clone()
+        if !(t is .Obj(_)) { return refuse("schema.tables[$i] must be an object")? }
+        if !only_keys(t, ["tableName", "fields", "indexes"]) { return refuse("schema.tables[$i] has unknown fields")? }
+        let name = t.text("tableName") ?? ""
+        if !safe_identifier(name) || reserved_table(name) || !names.insert(name.clone()) { return refuse("schema.tables[$i] tableName is invalid or duplicate")? }
+        let .Some(.Obj(fields)) = t.get("fields") else { return refuse("schema.tables[$i] fields must be an object")? }
+        if fields.len() > 256 { return refuse("schema.tables[$i] fields must be an object")? }
+        for f in fields {
+            if !document_field_ok(f.key) || !descriptor_ok(f.value) || !paths_unambiguous(f.value, 0) { return refuse("schema.tables[$i] invalid field \"${f.key}\"")? }
+            nodes += count_nodes(f.value, 0) ?? refuse("schema.tables[$i] invalid field \"${f.key}\"")?
+            if nodes > MAX_NODES { return refuse("schema has too many validator nodes")? }
+            id_targets(f.value, mut targets, 0)
+        }
+        if t.get("indexes") is .Some(raw) {
+            let .Arr(indexes) = raw else { return refuse("schema.tables[$i].indexes must be an array")? }
+            if indexes.len() > 64 { return refuse("schema.tables[$i].indexes must be an array")? }
+            let seen: Set<str> = Set.new()
+            for k in 0..indexes.len() {
+                check_index(indexes[k], Json.Obj(fields.clone()), mut seen, "schema.tables[$i].indexes[$k]")?
+            }
+        }
+    }
+    for t in targets.items_view() {
+        if !names.contains(t) { return refuse("schema id validator targets unknown table")? }
+    }
+}
+
+priv fn check_index(x: Json, fields: Json, mut seen: Set<str>, at: str) fails { Invalid } {
+    if !(x is .Obj(_)) { return refuse("$at must be an object")? }
+    if !only_keys(x, ["name", "fields"]) { return refuse("$at has unknown fields")? }
+    let name = x.text("name") ?? ""
+    if !safe_identifier(name) || !seen.insert(name) { return refuse("$at name is invalid or duplicate")? }
+    let .Some(.Arr(list)) = x.get("fields") else { return refuse("$at fields must be an array")? }
+    if list.len() == 0 || list.len() > 16 { return refuse("$at fields must not be empty")? }
+    let used: Set<str> = Set.new()
+    for f in list {
+        let .Str(path) = f else { return refuse("$at field is invalid")? }
+        let v = field_validator(fields, path) ?? refuse("$at field is invalid")?
+        if !used.insert(path.clone()) || !indexable(v) { return refuse("$at field is invalid")? }
+    }
+}
+
+priv fn document_field_ok(key: str) -> bool {
+    safe_wire_key(key) && !key.contains(".") && key != "_id" && key != "_creationTime" && !key.starts_with("_pbvex_")
+}
+
+/// Whether no declared object has a key with a dot, which a field path couldn't tell from nesting.
+priv fn paths_unambiguous(v: Json, depth: u64) -> bool {
+    if depth > MAX_DEPTH { return false }
+    match v.text("type") ?? "" {
+        "optional" | "defaulted" => if v.get("validator") is .Some(child) { paths_unambiguous(child, depth + 1) } else { false },
+        "object" => {
+            if v.size() == 1 { return true }
+            let .Some(.Obj(shape)) = validator_shape(v) else { return false }
+            for m in shape { if m.key.contains(".") || !paths_unambiguous(m.value, depth + 1) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+
+/// The validators directly inside `v`.
+priv fn child_validators(v: Json) -> Vec<Json> {
+    let out: Vec<Json> = []
+    let take: Vec<str> = match v.text("type") ?? "" {
+        "array" => ["item"],
+        "record" => ["key", "value"],
+        "optional" | "defaulted" => ["validator"],
+        _ => [],
+    }
+    for key in take { if v.get(key) is .Some(x) { out.push(x.to_owned()) } }
+    match v.text("type") ?? "" {
+        "object" => { if validator_shape(v) is .Some(.Obj(shape)) { for m in shape { out.push(m.value.clone()) } } },
+        "union" => { if v.get("validators") is .Some(.Arr(list)) { for x in list { out.push(x.clone()) } } },
+        _ => {},
+    }
+    out
+}
+
+priv fn count_nodes(v: Json, depth: u64) -> Option<u64> {
+    if depth > MAX_DEPTH || !(v is .Obj(_)) { return .None }
+    let n: u64 = 1
+    for x in child_validators(v) {
+        n += count_nodes(x, depth + 1) ?? return .None
+        if n > MAX_NODES { return .None }
+    }
+    .Some(n)
+}
+
+/// Adds every table that `v` holds ids of.
+priv fn id_targets(v: Json, mut out: Set<str>, depth: u64) {
+    if depth > MAX_DEPTH { return }
+    if (v.text("type") ?? "") == "id" { if v.text("tableName") is .Some(t) { out.insert(t) } }
+    for x in child_validators(v) { id_targets(x, mut out, depth + 1) }
+}
+
+// --- migrations ---
+
+priv fn migration_id_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() > 128 || s.contains("/") || !path_chars_ok(s, 0) { return false }
+    letter(s.byte(0)) || (s.byte(0) >= '0' && s.byte(0) <= '9')
+}
+
+priv fn parse_migrations(list: Option<Json>, schema: Json) -> Vec<Migration> fails { Invalid } {
+    let .Some(j) = list else { return [] }
+    let .Arr(items) = j else { return refuse("migrations must be an array with at most 256 entries")? }
+    if items.len() > 256 { return refuse("migrations must be an array with at most 256 entries")? }
+    let tables = table_names(schema)
+    let keys: Vec<str> = ["id", "table", "mode", "from", "to", "sourceSchemaHash", "targetSchemaHash", "checksum", "modulePath", "exportName", "reversibility"]
+    let out: Vec<Migration> = []
+    for i in 0..items.len() {
+        let x = items[i].clone()
+        if !(x is .Obj(_)) { return refuse("migration[$i] must be an object")? }
+        if !only_keys(x, keys) || x.size() != 11 { return refuse("migration[$i] has unknown or missing fields")? }
+        let id = x.text("id") ?? ""
+        if !migration_id_ok(id) { return refuse("migration[$i] id is invalid")? }
+        let table = x.text("table") ?? ""
+        if !safe_identifier(table) || lower(table).starts_with("pbvex_cmp_") || !tables.contains(table) { return refuse("migration[$i] table is invalid")? }
+        if (x.text("mode") ?? "") != "transactional" || (x.text("reversibility") ?? "") != "reversible" { return refuse("migration[$i] mode or reversibility is invalid")? }
+        let from: Json = present(x, "from") ?? Json.Null
+        let to: Json = present(x, "to") ?? Json.Null
+        if (from.text("type") ?? "") != "object" || (to.text("type") ?? "") != "object" || !descriptor_ok(from) || !descriptor_ok(to) { return refuse("migration[$i] from and to must be object validators")? }
+        let source_hash = x.text("sourceSchemaHash") ?? ""
+        let target_hash = x.text("targetSchemaHash") ?? ""
+        if json_hash(from) != source_hash || json_hash(to) != target_hash { return refuse("migration[$i] schema hash is invalid")? }
+        let checksum = x.text("checksum") ?? ""
+        let module = x.text("modulePath") ?? ""
+        if !sha256_ok(checksum) || !module_path_ok(module) || !module.starts_with("pbvex/migrations/") || !module.ends_with(".ts") || !export_ok(x.text("exportName") ?? "") { return refuse("migration[$i] source binding or checksum is invalid")? }
+        if out.len() > 0 && !text_before(out[out.len() - 1].id, id) { return refuse("migrations entries must be sorted by id")? }
+        let json = Json.object()
+        for k in keys { if x.get(k) is .Some(v) { json.set(k, v.to_owned()) } }
+        out.push(Migration { id, table, from, to, source_hash, target_hash, checksum, json })
+    }
+    out
+}
+
+pub fn json_hash(j: Json) -> str { sha256_hex(std.bytes.of_str(j.canonical())) }
+
+// --- components ---
+
+priv struct ComponentDef {
+    id: str
+    modules: Vec<str>
+    schema: Json
+    args: Option<Json>
+    env: Json
+    depends: Vec<str>
+    json: Json
+}
+
+priv struct Components {
+    mounts: Vec<Mount>
+    json: Json
+}
+
+priv fn component_id_ok(s: str) -> bool {
+    s.len() > 0 && s.len() <= 1024 && letter(s.byte(0)) && !s.contains(".") && !s.contains("/") && path_chars_ok(s, 1)
+}
+
+priv fn component_module_ok(s: str) -> bool {
+    s.len() > 0 && s.len() <= 4096 && letter(s.byte(0)) && s.ends_with(".ts") && s.len() > 4 && !s.contains("..") && path_chars_ok(s, 1)
+}
+
+priv fn parse_components(j: Json) -> Components fails { Invalid } {
+    if !(j is .Obj(_)) { return refuse("components must be an object")? }
+    if !only_keys(j, ["definitions", "mounts"]) { return refuse("components has unknown fields")? }
+    let .Some(.Arr(raw)) = j.get("definitions") else { return refuse("components.definitions: definitions must be an array")? }
+    let defs: Vec<ComponentDef> = []
+    let ids: Set<str> = Set.new()
+    for i in 0..raw.len() {
+        let d = parse_definition(raw[i]) catch { Invalid { message } => refuse("components.definitions: definitions[$i] $message")? }
+        if !ids.insert(d.id.clone()) { return refuse("components.definitions: definitions[$i] duplicate componentId \"${d.id}\"")? }
+        defs.push(d)
+    }
+    if defs.len() > 1024 { return refuse("components.definitions exceeds 1024")? }
+    check_dependencies(defs)?
+    let .Some(.Arr(tree)) = j.get("mounts") else { return refuse("components.mounts: mounts must be an array")? }
+    let mounts: Vec<Mount> = []
+    let paths: Set<str> = Set.new()
+    let stored: Vec<Json> = []
+    for i in 0..tree.len() {
+        stored.push(parse_mount(tree[i], "", defs, mut mounts, mut paths, 1) catch { Invalid { message } => refuse("components.mounts: mounts[$i]: $message")? })
+    }
+    check_module_owners(mounts)?
+    let out = Json.object()
+    if defs.len() > 0 {
+        let list: Vec<Json> = []
+        for d in defs { list.push(d.json.clone()) }
+        out.set("definitions", .Arr(list))
+    }
+    if stored.len() > 0 { out.set("mounts", .Arr(stored)) }
+    Components { mounts, json: if out.size() == 0 { Json.Null } else { out } }
+}
+
+priv fn parse_definition(j: Json) -> ComponentDef fails { Invalid } {
+    if !(j is .Obj(_)) { return refuse("must be an object")? }
+    if !only_keys(j, ["componentId", "modulePaths", "moduleHashes", "schema", "args", "env", "dependencies"]) { return refuse("has unknown fields")? }
+    let id = j.text("componentId") ?? ""
+    if !component_id_ok(id) { return refuse("componentId is invalid")? }
+    let .Some(.Arr(paths)) = j.get("modulePaths") else { return refuse("modulePaths: modulePaths must be an array")? }
+    if paths.len() == 0 { return refuse("modulePaths: modulePaths must be a non-empty array")? }
+    let modules: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let hashes: Json = present(j, "moduleHashes") ?? Json.Null
+    for p in paths {
+        let .Str(path) = p else { return refuse("modulePaths: a path is not text")? }
+        if !component_module_ok(path) || !seen.insert(path.clone()) { return refuse("modulePaths: \"$path\" is invalid or duplicate")? }
+        if !sha256_ok(hashes.text(path) ?? "") { return refuse("moduleHashes: \"$path\" is not a SHA-256 hex")? }
+        modules.push(path.clone())
+    }
+    if hashes.size() != modules.len() { return refuse("moduleHashes: moduleHashes contains a key not in modulePaths")? }
+    let out = Json.object().with("componentId", Json.str(id)).with("modulePaths", .Arr(paths.clone())).with("moduleHashes", hashes)
+    let schema = Json.object().with("tables", .Arr([]))
+    if present(j, "schema") is .Some(s) {
+        parse_schema(s) catch { Invalid { message } => fail Invalid { message: "schema: $message" } }
+        out.set("schema", s.clone())
+        schema = s
+    }
+    let args = present(j, "args")
+    if args is .Some(a) {
+        if !descriptor_ok(a) { return refuse("args is not a valid validator descriptor")? }
+        out.set("args", a.clone())
+    }
+    let env = Json.object()
+    if present(j, "env") is .Some(e) {
+        let .Obj(members) = e else { return refuse("env: env must be an object")? }
+        for m in members {
+            if !safe_wire_key(m.key) || !only_keys(m.value, ["type", "value", "name"]) { return refuse("env \"${m.key}\" is invalid")? }
+            let kind = m.value.text("type") ?? ""
+            let needed: str = if kind == "value" { "value" } else if kind == "envVar" { "name" } else { return refuse("env \"${m.key}\": env arg type must be 'value' or 'envVar'")? }
+            if (m.value.text(needed) ?? "") == "" { return refuse("env \"${m.key}\": env arg $needed must be a string")? }
+            let entry = Json.object().with("type", Json.str(kind))
+            for k in ["value", "name"] { if (m.value.text(k) ?? "") != "" { entry.set(k, Json.str(m.value.text(k) ?? "")) } }
+            env.set(m.key, entry)
+        }
+        if env.size() > 0 { out.set("env", env.clone()) }
+    }
+    let depends: Vec<str> = []
+    if present(j, "dependencies") is .Some(list) {
+        let .Arr(items) = list else { return refuse("dependencies: dependencies must be an array")? }
+        for x in items {
+            let .Str(d) = x else { return refuse("dependencies: a dependency is invalid")? }
+            if !component_id_ok(d) || depends.contains(d) { return refuse("dependencies: \"$d\" is invalid or duplicate")? }
+            depends.push(d.clone())
+        }
+        if items.len() > 0 { out.set("dependencies", list.clone()) }
+    }
+    ComponentDef { id, modules, schema, args, env, depends, json: out }
+}
+
+/// Refuses missing definitions, cycles, and chains of more than 33 definitions.
+priv fn check_dependencies(defs: Vec<ComponentDef>) fails { Invalid } {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..defs.len() { at.insert(defs[i].id.clone(), i) }
+    for d in defs {
+        for x in d.depends { if !at.contains(x) { return refuse("components.dependencies: component dependency \"$x\" is not defined")? } }
+    }
+    // `height[i]` is the longest chain below `i`. A cycle never settles.
+    let height: Vec<u64> = Vec.filled(defs.len(), 0)
+    for round in 0..34 {
+        let changed = false
+        for i in 0..defs.len() {
+            for x in defs[i].depends {
+                let below = height[at.lookup(x) ?? 0] + 1
+                if below > height[i] {
+                    height[i] = below
+                    changed = true
+                }
+            }
+            if height[i] > 32 { return refuse("components.dependencies: component dependencies are cyclic or deeper than 32")? }
+        }
+        if !changed { return }
+    }
+    refuse("components.dependencies: component dependencies are cyclic or deeper than 32")?
+}
+
+priv fn parse_mount(j: Json, parent: str, defs: Vec<ComponentDef>, mut mounts: Vec<Mount>, mut paths: Set<str>, depth: u64) -> Json fails { Invalid } {
+    if depth > 32 { return refuse("mount depth exceeds 32")? }
+    if !(j is .Obj(_)) { return refuse("mount must be an object")? }
+    if !only_keys(j, ["name", "componentId", "args", "children"]) { return refuse("mount has unknown fields")? }
+    let name = j.text("name") ?? ""
+    if !safe_identifier(name) { return refuse("mount name is invalid")? }
+    let path: str = if parent == "" { name.clone() } else { "$parent/$name" }
+    if !paths.insert(path.clone()) { return refuse("duplicate mount path \"$path\"")? }
+    let id = j.text("componentId") ?? ""
+    let at: Option<u64> = .None
+    for i in 0..defs.len() { if defs[i].id == id { at = .Some(i) } }
+    let .Some(d) = at else { return refuse("mount \"$path\" references unknown component \"$id\"")? }
+    let out = Json.object().with("name", Json.str(name)).with("componentId", Json.str(id))
+    let args: Option<Json> = .None
+    if j.get("args") is .Some(a) {
+        let .Some(v) = defs[d].args else { return refuse("mount \"$path\" does not accept args")? }
+        if !plain_json_ok(a, 0) { return refuse("mount args must be a valid JSON value")? }
+        if !component_value_ok(v, a) { return refuse("mount \"$path\" args validation failed")? }
+        args = .Some(a.to_owned())
+        out.set("args", a.to_owned())
+    } else if defs[d].args is .Some(v) {
+        if !may_be_omitted(v) { return refuse("mount \"$path\" requires args")? }
+    }
+    let args_validator: Option<Json> = if defs[d].args is .Some(v) { .Some(v.clone()) } else { .None }
+    mounts.push(Mount { path: path.clone(), space: mount_space(path), component: id, args, args_validator, env: defs[d].env.clone(), schema: defs[d].schema.clone(), modules: defs[d].modules.clone() })
+    if present(j, "children") is .Some(list) {
+        let .Arr(items) = list else { return refuse("mount children must be an array")? }
+        let children: Vec<Json> = []
+        for i in 0..items.len() {
+            children.push(parse_mount(items[i], path, defs, mut mounts, mut paths, depth + 1) catch { Invalid { message } => refuse("children[$i]: $message")? })
+        }
+        if children.len() > 0 { out.set("children", .Arr(children)) }
+    }
+    out
+}
+
+/// Whether a value of `v` may be left out altogether.
+priv fn may_be_omitted(v: Json) -> bool {
+    match v.text("type") ?? "" {
+        "optional" | "defaulted" => true,
+        "union" => {
+            if v.get("validators") is .Some(.Arr(list)) { for x in list { if may_be_omitted(x) { return true } } }
+            false
+        },
+        "object" => {
+            let .Some(.Obj(shape)) = v.get("shape") else { return false }
+            for m in shape { if !may_be_omitted(m.value) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Refuses a component whose own directory has the name of a mount below it.
+priv fn check_module_owners(mounts: Vec<Mount>) fails { Invalid } {
+    let paths: Set<str> = Set.new()
+    for m in mounts { paths.insert(m.path.clone()) }
+    for m in mounts {
+        for x in m.modules {
+            let first = x.split("/")[0]
+            if paths.contains("${m.path}/$first") { return refuse("components.mounts: component module \"${m.path}/$x\" collides with descendant mount \"${m.path}/$first\"")? }
+        }
+    }
+}
+
+priv fn check_function_mounts(functions: Vec<Function>, mounts: Vec<Mount>) fails { Invalid } {
+    let root = "pbvex/components/"
+    if mounts.len() == 0 { return }
+    for f in functions {
+        if !f.module.starts_with(root) { continue }
+        let i = mount_index(mounts, f.module) ?? refuse("function \"${f.name}\" modulePath \"${f.module}\" does not match any component mount")?
+        let rest: str = f.module[root.len() + mounts[i].path.len() + 1..f.module.len()].clone()
+        if !mounts[i].modules.contains(rest) { return refuse("function \"${f.name}\" modulePath \"${f.module}\" is not declared by mount \"${mounts[i].path}\"")? }
+    }
+}
+
+priv fn base32_lower(bytes: [u8]) -> str {
+    let letters = "abcdefghijklmnopqrstuvwxyz234567"
+    let out = std.bytes.Bytes.new()
+    let held: u64 = 0
+    let bits: u64 = 0
+    for i in 0..bytes.len {
+        held = ((held & 0xff) << 8) | bytes[i].to_u64()
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            out.push_byte(letters.byte((held >> bits) & 31))
+        }
+    }
+    if bits > 0 { out.push_byte(letters.byte((held << (5 - bits)) & 31)) }
+    out.to_str() ?? ""
+}
+
+/// The namespace of a mount. It depends only on the path, so an upgraded component keeps its data.
+pub fn mount_space(path: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("pbvex:component-namespace:v1")
+    b.push_byte(0)
+    b.push_str(path)
+    "cmp_${base32_lower(std.crypto.sha256(b.view_of()))}"
+}
+
+/// Checks that every component id is the hash of its definition and of the bundle it was built into.
+pub fn check_component_ids(manifest: Json, bundle_sha: str) fails { Invalid } {
+    let .Some(components) = manifest.get("components") else { return }
+    let .Some(.Arr(defs)) = components.get("definitions") else { return }
+    for d in defs {
+        let input = Json.object().with("dependencies", present(d, "dependencies") ?? Json.Arr([])).with("bundleSha", Json.str(bundle_sha))
+        for k in ["modulePaths", "moduleHashes", "schema", "args", "env"] { if present(d, k) is .Some(v) { input.set(k, v) } }
+        let id = d.text("componentId") ?? ""
+        if id != "def_${json_hash(input)}" { return refuse("components.definitions componentId \"$id\": does not match content hash")? }
+    }
+}

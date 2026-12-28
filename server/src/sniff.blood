@@ -1,0 +1,373 @@
+/// What a file really is, judged by its first bytes as the `mimetype` library for Go does.
+///
+/// Rare formats that it knows and this doesn't come out as `application/octet-stream` or `text/plain`.
+namespace pbvex
+
+priv const SNIFF_BYTES: u64 = 4096
+
+priv fn at(data: [u8], from: u64, want: str) -> bool {
+    if data.len() < from + want.len() { return false }
+    for i in 0..want.len() { if data[from + i] != want.byte(i) { return false } }
+    true
+}
+
+priv fn at_hex(data: [u8], from: u64, want: str) -> bool {
+    let n = want.len() / 2
+    if data.len() < from + n { return false }
+    for i in 0..n { if data[from + i] != (std.enc.hex_nibble(want.byte(i * 2)) ?? 0) * 16 + (std.enc.hex_nibble(want.byte(i * 2 + 1)) ?? 0) { return false } }
+    true
+}
+
+priv fn find_in(data: [u8], from: u64, to: u64, want: str) -> Option<u64> {
+    let end = std.num.min(to, data.len())
+    for i in from..end { if i + want.len() <= end && data[i] == want.byte(0) && at(data, i, want) { return .Some(i) } }
+    .None
+}
+
+/// The media type of `data`, without parameters.
+pub fn sniff(data: [u8]) -> str {
+    let cut = data.len() >= SNIFF_BYTES
+    let d = data[0..std.num.min(data.len(), SNIFF_BYTES)]
+    if at(d, 0, "/* XPM */") { return "image/x-xpixmap" }
+    if at_hex(d, 0, "377abcaf271c") { return "application/x-7z-compressed" }
+    if d.len() > 3 && at(d, 0, "PK") && (d[2] == 3 || d[2] == 5 || d[2] == 7) && (d[3] == 4 || d[3] == 6 || d[3] == 8) { return zip_kind(d) }
+    if find_in(d, 0, 1024, "%PDF-") is .Some(_) { return "application/pdf" }
+    if at(d, 0, "OggS\0") {
+        if d.len() < 37 { return "application/ogg" }
+        if at_hex(d, 28, "7f464c4143") || at_hex(d, 28, "01766f72626973") || at(d, 28, "OpusHead") || at(d, 28, "Speex   ") { return "audio/ogg" }
+        if at_hex(d, 28, "807468656f7261") || at(d, 28, "fishead\0") || at_hex(d, 28, "01766964656f000000") { return "video/ogg" }
+        return "application/ogg"
+    }
+    if at_hex(d, 0, "89504e470d0a1a0a") { return if is_apng(d) { "image/apng" } else { "image/png" } }
+    if d.len() > 12 && at(d, 0, "RIFF") {
+        if at(d, 8, "WEBP") { return "image/webp" }
+        if at(d, 8, "WAVE") { return "audio/wav" }
+        if d.len() > 16 && at(d, 8, "AVI LIST") { return "video/x-msvideo" }
+        if at(d, 8, "QLCM") { return "audio/qcelp" }
+    }
+    if d.len() > 12 && at(d, 0, "FORM") && at(d, 8, "AIFF") { return "audio/aiff" }
+    if d.len() >= 24 && (at(d, 4, "jP  ") || at(d, 4, "jP2 ")) {
+        if at(d, 20, "jp2 ") { return "image/jp2" }
+        if at(d, 20, "jpx ") { return "image/jpx" }
+        if at(d, 20, "jpm ") { return "image/jpm" }
+    }
+    if d.len() >= 18 && at(d, 0, "BM") {
+        let size = d[14].to_u32() + d[15].to_u32() * 256 + d[16].to_u32() * 65536 + d[17].to_u32() * 16777216
+        for n in [48u32, 24, 16, 64, 52, 56, 40, 124, 108] { if size == n { return "image/bmp" } }
+    }
+    for (head, kind) in [("ffd8ff", "image/jpeg"), ("ff0a", "image/jxl"), ("0000000c4a584c200d0a870a", "image/jxl"), ("474946383761", "image/gif"), ("474946383961", "image/gif"), ("4d5a", "application/vnd.microsoft.portable-executable"),
+        ("252150532d41646f62652d", "application/postscript"), ("38425053", "image/vnd.adobe.photoshop"), ("d0cf11e0a1b11ae1", "application/x-ole-storage"), ("7f454c46", "application/x-elf"), ("213c617263683e", "application/x-archive"),
+        ("425a68", "application/x-bzip2"), ("49492a00", "image/tiff"), ("4d4d002a", "image/tiff"), ("00000100", "image/x-icon"), ("00000200", "image/x-icon"), ("664c614300000022", "audio/flac"), ("4d546864", "audio/midi"),
+        ("4d50434b", "audio/musepack"), ("2321414d52", "audio/amr"), ("2e736e64", "audio/basic"), ("464c5601", "video/x-flv"), ("3026b2758e66cf11a6d900aa0062ce6c", "video/x-ms-asf"), ("1f8b", "application/gzip"),
+        ("0061736d", "application/wasm"), ("774f4646", "font/woff"), ("774f4632", "font/woff2"), ("4f54544f", "font/otf"), ("0001000000", "font/ttf"), ("74746366", "font/collection"), ("526172211a0700", "application/vnd.rar"),
+        ("526172211a070100", "application/vnd.rar"), ("53514c69746520666f726d6174203300", "application/vnd.sqlite3"), ("28b52ffd", "application/zstd"), ("fd377a585a00", "application/x-xz"), ("4d534346", "application/vnd.ms-cab-compressed"),
+        ("4c5a4950", "application/lzip"), ("676c5446", "model/gltf-binary"), ("50415231", "application/vnd.apache.parquet"), ("4949bc01", "image/jxr"), ("69636e73", "image/x-icns"), ("67696d7020786366", "image/x-xcf")] {
+        if at_hex(d, 0, head) { return kind.clone() }
+    }
+    if at(d, 257, "ustar") { return "application/x-tar" }
+    if d.len() > 3 && at_hex(d, 0, "000001") && d[3] >= 0xB0 && d[3] <= 0xBF { return "video/mpeg" }
+    if d.len() >= 12 {
+        if d[0] == 0 && (at(d, 4, "ftypqt  ") || at(d, 4, "ftypmoov")) { return "video/quicktime" }
+        for a in ["moov\0", "mdat\0", "free\0", "skip\0", "pnot\0"] { if at(d, 4, a) { return "video/quicktime" } }
+        if at_hex(d, 0, "0000000877696465") { return "video/quicktime" }
+        if d[0] == 0 && at(d, 4, "ftyp") { return mp4_kind(d) }
+    }
+    if at_hex(d, 0, "1a45dfa3") {
+        for i in 1..d.len() {
+            if i + 3 < d.len() && d[i] == 0x42 && d[i + 1] == 0x82 {
+                let n: u64 = 1
+                let mask: u8 = 128
+                while n < 8 && d[i + 2] & mask == 0 { mask = mask / 2; n += 1 }
+                if at(d, i + 2 + n, "webm") { return "video/webm" }
+                if at(d, i + 2 + n, "matroska") { return "video/matroska" }
+                break
+            }
+        }
+    }
+    if d.len() > 1 && d[0] == 0xFF && (d[1] == 0xF1 || d[1] == 0xF9) { return "audio/aac" }
+    if at(d, 0, "#EXTM3U\n") || at(d, 0, "#EXTM3U\r\n") { return "application/vnd.apple.mpegurl" }
+    if is_mp3(d) { return "audio/mpeg" }
+    if is_text(d) { return text_kind(d, cut) }
+    "application/octet-stream"
+}
+
+priv fn mp4_kind(d: [u8]) -> str {
+    for (brands, kind) in [("avif avis", "image/avif"), ("3gp1 3gp2 3gp3 3gp4 3gp5 3gp6 3gp7 3gs7 3ge6 3ge7 3gg6", "video/3gpp"), ("3g24 3g25 3g26 3g2a 3g2b 3g2c KDDI", "video/3gpp2"), ("MSNV NDAS", "audio/mp4"),
+        ("heic heix", "image/heic"), ("hevc hevx", "image/heic-sequence"), ("mif1 heim heis avic", "image/heif"), ("msf1 hevm hevs avcs", "image/heif-sequence"), ("mj2s mjp2 MFSM MGSV", "video/mj2"), ("M4VH M4VP", "video/x-m4v"),
+        ("dby1 dsms dts1 dts2 dts3 dmb1 dmpf drc1 dv1a dv1b dv2a dv2b dv3a dv3b dvr1 dvt1 emsg", "video/vnd.dvb.file")] {
+        for b in brands.split(" ") { if at(d, 8, b) { return kind.clone() } }
+    }
+    if at(d, 8, "F4A ") || at(d, 8, "F4B ") || at(d, 8, "M4B ") || at(d, 8, "M4P ") { return "audio/mp4" }
+    if at(d, 8, "M4A ") { return "audio/x-m4a" }
+    if at(d, 8, "M4V ") { return "video/x-m4v" }
+    if at(d, 8, "mqt ") { return "video/quicktime" }
+    "video/mp4"
+}
+
+/// The names of the first files of an archive.
+priv fn zip_names(d: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while out.len() < 100 {
+        let p = find_in(d, i, d.len(), "PK\u{3}\u{4}") ?? return out
+        if p + 30 > d.len() { return out }
+        let n = d[p + 26].to_u64() + d[p + 27].to_u64() * 256
+        if n == 0 || p + 30 + n > d.len() { return out }
+        out.push(std.text.from_utf8_slice(d[p + 30..p + 30 + n]) ?? "?")
+        i = p + 30
+    }
+    out
+}
+
+priv fn zip_kind(d: [u8]) -> str {
+    let names = zip_names(d)
+    let first: str = if names.len() > 0 { names[0].clone() } else { "" }
+    if first == "[Content_Types].xml" || first.starts_with("_rels/") || first.starts_with("docProps/") || first.starts_with("customXml/") || first.starts_with("[trash]/") || first.starts_with("word/") || first.starts_with("ppt/") || first.starts_with("xl/") || first.starts_with("visio/") {
+        for n in names {
+            if n.starts_with("word/") { return "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }
+            if n.starts_with("ppt/") { return "application/vnd.openxmlformats-officedocument.presentationml.presentation" }
+            if n.starts_with("xl/") { return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }
+            if n.starts_with("visio/") { return "application/vnd.ms-visio.drawing.main+xml" }
+        }
+    }
+    if at(d, 30, "mimetypeapplication/epub+zip") { return "application/epub+zip" }
+    for n in names { if n == "AndroidManifest.xml" || n == "META-INF/com/android/build/gradle/app-metadata.properties" || n == "classes.dex" || n == "resources.arsc" || n == "res/drawable" { return "application/vnd.android.package-archive" } }
+    if first == "META-INF/" || first == "META-INF/MANIFEST.MF" { return "application/java-archive" }
+    let open = "application/vnd.oasis.opendocument."
+    if at(d, 30, "mimetype$open") {
+        for k in ["text-template", "text", "spreadsheet-template", "spreadsheet", "presentation-template", "presentation", "graphics-template", "graphics", "formula", "chart"] { if at(d, 38 + open.len(), k) { return "$open$k" } }
+    }
+    if at(d, 30, "mimetypeapplication/vnd.sun.xml.calc") { return "application/vnd.sun.xml.calc" }
+    for n in names { if n == "doc.kml" { return "application/vnd.google-earth.kmz" } }
+    "application/zip"
+}
+
+priv fn is_apng(d: [u8]) -> bool {
+    let i: u64 = 8
+    for _ in 0..32 {
+        if i + 8 > d.len() { return false }
+        // Upstream looks for the names at the length, so each step lands on a name.
+        if at(d, i + 4, "acTL") { return true }
+        if at(d, i + 4, "IDAT") { return false }
+        i += 12 + d[i].to_u64() * 16777216 + d[i + 1].to_u64() * 65536 + d[i + 2].to_u64() * 256 + d[i + 3].to_u64()
+    }
+    false
+}
+
+/// Like the library, except that sound that starts in the middle of a stream isn't searched for.
+priv fn is_mp3(d: [u8]) -> bool {
+    if d.len() < 3 { return false }
+    if d.len() >= 10 && at(d, 0, "ID3") && d[3] >= 2 && d[3] <= 4 && d[4] == 0 && d[5] & 15 == 0 && (d[6] | d[7] | d[8] | d[9]) < 128 {
+        let size = d[6].to_u64() * 2097152 + d[7].to_u64() * 16384 + d[8].to_u64() * 128 + d[9].to_u64()
+        return size > 0 && size < 10485760
+    }
+    let b = d[1] & 0xFE
+    d[0] == 0xFF && (b == 0xFA || b == 0xF2 || b == 0xE2 || b == 0xFC || b == 0xF4)
+}
+
+// --- text ---
+
+priv fn is_text(d: [u8]) -> bool {
+    if at_hex(d, 0, "efbbbf") || at_hex(d, 0, "fffe") || at_hex(d, 0, "feff") || at_hex(d, 0, "0000feff") { return true }
+    for b in d { if b <= 8 || b == 11 || (b >= 14 && b <= 26) || (b >= 28 && b <= 31) { return false } }
+    true
+}
+
+priv fn is_gap(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 }
+
+priv fn skip_gaps(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && is_gap(d[i]) { i += 1 }
+    i
+}
+
+/// Whether `want`, given in capitals, is at `from` in any case.
+priv fn at_any_case(d: [u8], from: u64, want: str) -> bool {
+    if d.len() < from + want.len() { return false }
+    for i in 0..want.len() {
+        let w = want.byte(i)
+        let b = d[from + i]
+        if w >= 'A' && w <= 'Z' { b = b & 0xDF }
+        if b != w { return false }
+    }
+    true
+}
+
+priv fn has_tag(d: [u8], tags: [str]) -> bool {
+    let i = skip_gaps(d, if at_hex(d, 0, "efbbbf") { 3 } else { 0 })
+    for t in tags {
+        if at_any_case(d, i, t) && i + t.len() < d.len() { let next = d[i + t.len()]; if is_gap(next) || next == '>' { return true } }
+    }
+    false
+}
+
+priv fn text_kind(d: [u8], cut: bool) -> str {
+    if is_svg(d) { return "image/svg+xml" }
+    if has_tag(d, ["<!DOCTYPE HTML", "<HTML", "<HEAD", "<SCRIPT", "<IFRAME", "<H1", "<DIV", "<FONT", "<TABLE", "<A", "<STYLE", "<TITLE", "<B", "<BODY", "<BR", "<P", "<!--"]) { return "text/html" }
+    if has_tag(d, ["<?XML"]) { return xml_kind(d) }
+    if at_any_case(d, 0, "<?PHP") || at(d, 0, "<?\n") || at(d, 0, "<?\r") || at(d, 0, "<? ") { return "text/x-php" }
+    if script_kind(d) is .Some(kind) { return kind }
+    let first = skip_gaps(d, 0)
+    if first < d.len() && (d[first] == '{' || d[first] == '[') { if json_ok(d, 0, d.len(), cut) { return json_kind(d) } }
+    if is_ndjson(d) { return "application/x-ndjson" }
+    if at(d, 0, "{\\rtf") { return "text/rtf" }
+    if is_srt(d) { return "application/x-subrip" }
+    if is_table(d, ',', cut) { return "text/csv" }
+    if is_table(d, '\t', cut) { return "text/tab-separated-values" }
+    if at_any_case(d, 0, "BEGIN:VCARD\n") || at_any_case(d, 0, "BEGIN:VCARD\r\n") { return "text/vcard" }
+    if at_any_case(d, 0, "BEGIN:VCALENDAR\n") || at_any_case(d, 0, "BEGIN:VCALENDAR\r\n") { return "text/calendar" }
+    let v: u64 = if at_hex(d, 0, "efbbbf") { 3 } else { 0 }
+    if at(d, v, "WEBVTT") && (d.len() == v + 6 || d[v + 6] == '\n' || d[v + 6] == '\r' || d[v + 6] == ' ' || d[v + 6] == '\t') { return "text/vtt" }
+    "text/plain"
+}
+
+priv fn is_svg(d: [u8]) -> bool {
+    let i = skip_gaps(d, 0)
+    if at(d, i, "<?xml") { return find_in(d, i, d.len(), "<svg") is .Some(_) }
+    while at(d, i, "<!--") {
+        let end = find_in(d, i, d.len(), "-->") ?? return false
+        i = skip_gaps(d, end + 3)
+    }
+    at(d, i, "<svg") && find_in(d, i, d.len(), "http://www.w3.org/2000/svg") is .Some(_)
+}
+
+priv fn xml_kind(d: [u8]) -> str {
+    let i = skip_gaps(d, 0)
+    let head = d[i..std.num.min(d.len(), i + 512)]
+    if find_in(head, 1, 512, "<rss") is .Some(_) { return "application/rss+xml" }
+    for (tag, space, kind) in [("<feed", "xmlns=\"http://www.w3.org/2005/Atom\"", "application/atom+xml"), ("<kml", "xmlns=\"http://www.opengis.net/kml/2.2\"", "application/vnd.google-earth.kml+xml"), ("<gpx", "xmlns=\"http://www.topografix.com/GPX/1/1\"", "application/gpx+xml")] {
+        if find_in(head, 0, 512, tag) is .Some(p) { if find_in(head, p + 1, 512, space) is .Some(_) { return kind.clone() } }
+    }
+    for p in 0..std.num.min(d.len(), 1024) { if d[p] == '<' && (at_any_case(d, p, "<!DOCTYPE HTML") || at_any_case(d, p, "<HTML XMLNS=")) { return "application/xhtml+xml" } }
+    "text/xml"
+}
+
+priv fn script_kind(d: [u8]) -> Option<str> {
+    if !at(d, 0, "#!") { return .None }
+    let end = find_in(d, 0, d.len(), "\n") ?? d.len()
+    let line = (std.text.from_utf8_slice(d[2..end]) ?? return .None).trim().clone()
+    let words: Vec<str> = []
+    for w in line.split(" ") { if w != "" && w != "-S" { words.push(w.clone()) } }
+    if words.len() == 0 { return .None }
+    let run = words[0].clone()
+    if run == "/usr/bin/env" { if words.len() < 2 { return .None }; run = words[1].clone() }
+    else if run.starts_with("/usr/local/bin/") { run = run[15..run.len()].clone() }
+    else if run.starts_with("/usr/bin/") { run = run[9..run.len()].clone() }
+    else if run.starts_with("/bin/") { run = run[5..run.len()].clone() }
+    for (name, kind) in [("php", "text/x-php"), ("node", "text/javascript"), ("python", "text/x-python"), ("ruby", "text/x-ruby"), ("tcl", "text/x-tcl"), ("wish", "text/x-tcl")] { if run.starts_with(name) { return .Some(kind.clone()) } }
+    for (name, kind) in [("lua", "text/x-lua"), ("perl", "text/x-perl"), ("sh", "text/x-shellscript"), ("bash", "text/x-shellscript"), ("csh", "text/x-shellscript"), ("dash", "text/x-shellscript"), ("ksh", "text/x-shellscript"), ("tcsh", "text/x-shellscript"), ("zsh", "text/x-shellscript")] { if run == name { return .Some(kind.clone()) } }
+    .None
+}
+
+/// Whether `d[from..to]` is one JSON document or, when `cut`, the start of one.
+priv fn json_ok(d: [u8], from: u64, to: u64, cut: bool) -> bool {
+    // What closes each open list or object.
+    let open: Vec<u8> = []
+    let i = from
+    // 0: a value, 1: a value or the end of a list, 2: a key or the end of an object, 3: a key, 4: what follows a value
+    let want: u64 = 0
+    loop {
+        while i < to && is_gap(d[i]) && d[i] != 12 { i += 1 }
+        if i >= to { return if want == 4 && open.len() == 0 { true } else { cut } }
+        let b = d[i]
+        if want == 4 {
+            if open.len() == 0 { return false }
+            if b == ',' { want = if open[open.len() - 1] == '}' { 3 } else { 0 }; i += 1; continue }
+            if b != open[open.len() - 1] { return false }
+            let _ = open.pop() ?? 0
+            i += 1
+            continue
+        }
+        if (want == 1 && b == ']') || (want == 2 && b == '}') { let _ = open.pop() ?? 0; i += 1; want = 4; continue }
+        if b == '"' {
+            i += 1
+            while i < to && d[i] != '"' {
+                if d[i] < 32 { return false }
+                i += if d[i] == '\\' { 2 } else { 1 }
+            }
+            if i >= to { return cut }
+            i += 1
+            if want == 2 || want == 3 {
+                while i < to && is_gap(d[i]) { i += 1 }
+                if i >= to { return cut }
+                if d[i] != ':' { return false }
+                i += 1
+                want = 0
+            } else { want = 4 }
+            continue
+        }
+        if want == 2 || want == 3 { return false }
+        if b == '{' { open.push('}'); want = 2; i += 1; continue }
+        if b == '[' { open.push(']'); want = 1; i += 1; continue }
+        let start = i
+        while i < to && ((d[i] >= 'a' && d[i] <= 'z') || (d[i] >= '0' && d[i] <= '9') || byte_in(d[i], "+-.E")) { i += 1 }
+        let word = std.text.from_utf8_slice(d[start..i]) ?? ""
+        let number = if b == '-' || (b >= '0' && b <= '9') { try { std.num.parse_f64(word)?; true } catch { _ => false } } else { false }
+        if word == "" { return false }
+        if !(word == "true" || word == "false" || word == "null" || number) { return cut && i >= to }
+        want = 4
+    }
+}
+
+priv fn json_kind(d: [u8]) -> str {
+    let j = Json.parse_bytes(d) ?? return "application/json"
+    if j.get("asset") is .Some(a) { if a.text("version") is .Some(v) { if v == "1.0" || v == "2.0" { return "model/gltf+json" } } }
+    if j.text("bomFormat") is .Some(b) { if b == "CycloneDX" { return "application/vnd.cyclonedx+json" } }
+    if j.text("type") is .Some(t) {
+        for k in ["Feature", "FeatureCollection", "Point", "LineString", "Polygon", "MultiPoint", "MultiLineString", "MultiPolygon", "GeometryCollection"] { if t == k { return "application/geo+json" } }
+    }
+    "application/json"
+}
+
+priv fn is_ndjson(d: [u8]) -> bool {
+    let lines: u64 = 0
+    let groups: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let end = find_in(d, i, d.len(), "\n") ?? d.len()
+        if !json_ok(d, i, end, end == d.len()) { return false }
+        let p = skip_gaps(d, i)
+        if p < end && (d[p] == '{' || d[p] == '[') { groups += 1 }
+        lines += 1
+        i = end + 1
+    }
+    lines > 1 && groups > 0
+}
+
+priv fn is_srt(d: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(d) ?? return false
+    let lines = text.lines()
+    if lines.len() < 3 || lines[0].trim() != "1" || lines[2].trim() == "" { return false }
+    let t = lines[1].trim()
+    if t.len() != 29 || t.byte(2) != ':' || t.byte(5) != ':' || t.byte(8) != ',' || !t.contains(" --> ") { return false }
+    for i in 0..29 { let b = t.byte(i); if !((b >= '0' && b <= '9') || byte_in(b, ":, ->")) { return false } }
+    t[0..12] <= t[17..29]
+}
+
+/// How many fields each row has, up to ten rows. A comment or an empty line is no row.
+priv fn is_table(d: [u8], comma: u8, cut: bool) -> bool {
+    let rows: u64 = 0
+    let want: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '\n' { i += 1; continue }
+        if d[i] == '\r' && i + 1 < d.len() && d[i + 1] == '\n' { i += 2; continue }
+        if d[i] == '#' { while i < d.len() && d[i] != '\n' { i += 1 }; continue }
+        let fields: u64 = 1
+        let quoted = false
+        let fresh = true
+        while i < d.len() && (quoted || d[i] != '\n') {
+            let b = d[i]
+            if quoted { if b == '"' { if i + 1 < d.len() && d[i + 1] == '"' { i += 1 } else { quoted = false } } }
+            else if b == '"' && fresh { quoted = true }
+            else if b == comma { fields += 1; fresh = true; i += 1; continue }
+            fresh = false
+            i += 1
+        }
+        if rows == 0 { if fields < 2 { return false }; want = fields }
+        else if fields != want { return cut && fields < want && i >= d.len() && rows >= 2 }
+        rows += 1
+        if rows >= 10 { return true }
+    }
+    rows >= 2
+}

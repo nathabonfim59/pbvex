@@ -1,0 +1,356 @@
+/// Live queries: streams, their subscriptions, and rerunning them when data changes.
+namespace pbvex
+
+priv const MAX_STREAMS: u64 = 1000
+/// How many of them one address can have open without signing in, so that it can't take them all.
+pub const MAX_STRANGER_STREAMS: u64 = 100
+priv const MAX_SUBSCRIPTIONS: u64 = 1000
+pub const EVENT_OVERHEAD: u64 = 65536
+
+/// A query that a stream listens to.
+pub struct Subscription {
+    pub id: str
+    pub path: str
+    pub args: Json
+    pub request_id: str
+    /// The deployment it last ran on.
+    pub deployment: str = ""
+    /// Hash of the last payload sent.
+    pub sent: str = ""
+    priv running: bool = false
+    priv dirty: bool = false
+    /// Set when the operator's policy refused to run it. Only subscribing again tries it again.
+    priv paused: bool = false
+}
+
+priv struct Stream {
+    conn: http.ConnId
+    /// The session id, or the only subscription's id.
+    id: str
+    session: bool
+    /// Who opened it. Changes to the session must come from the same account.
+    key: str
+    /// Where it comes from, or empty when that stands for many people.
+    address: str
+    caller: Caller
+    /// Whether the connection takes events yet.
+    ready: bool
+    waiting: Vec<str>
+    subs: Vec<Subscription>
+}
+
+/// From now on nobody is signed in on the stream.
+priv fn Stream.leave(mut s: Stream) {
+    s.key = ""
+    s.caller.identity = Json.Null
+    s.caller.account = ""
+}
+
+/// One run of one subscription.
+pub struct LiveRun { pub conn: http.ConnId, pub sub: Subscription, pub caller: Caller }
+
+pub shareable service Live {
+    /// Adds a stream. Gives 200, or 503 when there are too many and 429 when there are from this address.
+    fn open(conn: http.ConnId, id: str, session: bool, key: str, address: str, caller: Caller, subs: Vec<Subscription>) -> u16
+    /// The connection takes events from now on.
+    fn ready(conn: http.ConnId)
+    fn closed(conn: http.ConnId)
+    /// Changes the subscriptions of a session. Gives 204, or 403 or 404 when it can't.
+    fn change(session: str, key: str, add: Vec<Subscription>, remove: Vec<str>) -> u16
+    /// Sends an event to a session, as long as it is open.
+    fn tell(session: str, event: str)
+    /// Everything has to run again.
+    fn touch()
+    /// Waits for something to run. `None` when the server stops.
+    fn next() -> Option<LiveRun>
+    /// Records a run, and sends what it gave if that is new. `size` is set when the deployment is new to the subscription.
+    fn finish(run: LiveRun, payload: str, size: Option<u64>, paused: bool)
+    fn ping()
+    /// Goes on with the streams of an account as if nobody was signed in, because its tokens are no longer good.
+    fn sign_out(key: str)
+    /// Does the same with one stream.
+    fn forget(conn: http.ConnId)
+    /// Does the same with the streams whose token has ended by `now`.
+    fn expire(now: i64)
+    fn stop()
+}
+
+pub fn event(id: str, op: str, extra: str) -> str { "{\"data\":{\"id\":${Json.str(id).encode()},\"op\":\"$op\"$extra}}" }
+
+priv struct Key { conn: http.ConnId, id: str }
+
+priv fn find_stream(list: Vec<Stream>, conn: http.ConnId) -> Option<u64> {
+    for i in 0..list.len() { if list[i].conn == conn { return .Some(i) } }
+    .None
+}
+
+/// Marks a subscription as needing a run, and says whether it has to be queued for one.
+priv fn mark(mut s: Subscription) -> bool {
+    if s.paused || s.dirty { return false }
+    s.dirty = true
+    !s.running
+}
+
+priv fn deliver(conn: http.ConnId, text: str) needs { http.SseHub } {
+    // A full queue empties as fast as the client reads. A client that doesn't is cut off by the write timeout.
+    for _ in 0..100 {
+        if http.SseHub.push_to(conn, http.SseFrame.data(text.clone())) { return }
+        pause_ms(20)
+    }
+}
+
+priv fn drop_queue(move q: std.sync.Channel<Key>) { std.sync.Channel.release(move q) }
+
+priv fn drop_streams(move m: std.sync.Mutex<Vec<Stream>>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+pub layer LiveStreams: Live needs { http.SseHub } {
+    let all: std.sync.Mutex<Vec<Stream>> = std.sync.Mutex.new([])
+    defer drop_streams(move all)
+    let queue: std.sync.Channel<Key> = std.sync.Channel.unbounded<Key>()
+    defer drop_queue(move queue)
+
+    fn open(conn: http.ConnId, id: str, session: bool, key: str, address: str, caller: Caller, subs: Vec<Subscription>) -> u16 {
+        all.with { mut list =>
+            if list.len() >= MAX_STREAMS { return 503 }
+            if key == "" && address != "" {
+                let n: u64 = 0
+                for s in list { if s.key == "" && s.address == address { n += 1 } }
+                if n >= MAX_STRANGER_STREAMS { return 429 }
+            }
+            let s = Stream { conn, id: id.clone(), session, key: key.clone(), address: address.clone(), caller: caller.clone(), ready: false, waiting: [], subs: subs.clone() }
+            if session { s.waiting.push(event(id, "session", "")) }
+            list.push(s)
+            200
+        }
+    }
+    fn ready(conn: http.ConnId) {
+        let events: Vec<str> = []
+        let runs: Vec<Key> = []
+        all.with { mut list =>
+            if find_stream(list, conn) is .Some(i) {
+                list[i].ready = true
+                events = std.mem.take(mut list[i].waiting)
+                for n in 0..list[i].subs.len() { if mark(mut list[i].subs[n]) { runs.push(Key { conn, id: list[i].subs[n].id.clone() }) } }
+            }
+        }
+        for e in events { let _ = http.SseHub.push_to(conn, http.SseFrame.data(e.clone())) }
+        for r in runs { let _ = queue.try_send(r.clone()) }
+    }
+    fn closed(conn: http.ConnId) { all.with { mut list => if find_stream(list, conn) is .Some(i) { let _ = list.swap_remove(i) ?? return } } }
+    fn change(session: str, key: str, add: Vec<Subscription>, remove: Vec<str>) -> u16 {
+        let runs: Vec<Key> = []
+        let refused: Vec<str> = []
+        let conn = http.ConnId { slot: 0, gen: 0 }
+        let status = all.with { mut list =>
+            let at = list.len()
+            for i in 0..list.len() { if list[i].session && list[i].id == session { at = i } }
+            if at == list.len() { return 404 }
+            if list[at].key != key { return 403 }
+            conn = list[at].conn
+            let kept: Vec<Subscription> = []
+            for s in list[at].subs { if !remove.contains(s.id) { kept.push(s.clone()) } }
+            for s in add {
+                let known = false
+                for k in kept { if k.id == s.id { known = true } }
+                if known { continue }
+                if kept.len() >= MAX_SUBSCRIPTIONS { refused.push(event(s.id, "message", ",\"payload\":${problem("bad_request", "Realtime session subscription limit reached.", s.request_id, .None).encode()}")); continue }
+                let fresh = s.clone()
+                if list[at].ready && mark(mut fresh) { runs.push(Key { conn, id: s.id.clone() }) }
+                kept.push(fresh)
+            }
+            list[at].subs = kept
+            204
+        }
+        for r in runs { let _ = queue.try_send(r.clone()) }
+        for r in refused { deliver(conn, r) }
+        status
+    }
+    fn tell(session: str, event: str) {
+        let to: Option<http.ConnId> = all.with { mut list =>
+            for s in list { if s.session && s.id == session { return .Some(s.conn) } }
+            .None
+        }
+        if to is .Some(conn) { deliver(conn, event) }
+    }
+    fn touch() {
+        let runs: Vec<Key> = []
+        all.with { mut list =>
+            for i in 0..list.len() {
+                if !list[i].ready { continue }
+                for n in 0..list[i].subs.len() { if mark(mut list[i].subs[n]) { runs.push(Key { conn: list[i].conn, id: list[i].subs[n].id.clone() }) } }
+            }
+        }
+        for r in runs { let _ = queue.try_send(r.clone()) }
+    }
+    fn next() -> Option<LiveRun> {
+        loop {
+            let k = queue.recv() catch { _ => return .None }
+            let run: Option<LiveRun> = all.with { mut list =>
+                let i = find_stream(list, k.conn) ?? return .None
+                for n in 0..list[i].subs.len() {
+                    if list[i].subs[n].id != k.id || list[i].subs[n].running { continue }
+                    list[i].subs[n].running = true
+                    // A change from here on needs another run.
+                    list[i].subs[n].dirty = false
+                    return .Some(LiveRun { conn: k.conn, sub: list[i].subs[n].clone(), caller: list[i].caller.clone() })
+                }
+                .None
+            }
+            if run is .Some(r) { return .Some(r.clone()) }
+        }
+    }
+    fn finish(run: LiveRun, payload: str, size: Option<u64>, paused: bool) {
+        let hash = sha256_hex(std.bytes.of_str(payload))
+        let live: bool = all.with { mut list =>
+            let i = find_stream(list, run.conn) ?? return false
+            for s in list[i].subs { if s.id == run.sub.id { return true } }
+            false
+        }
+        if live {
+            if size is .Some(n) { deliver(run.conn, event(run.sub.id, "subscribe", ",\"maxEventSize\":$n")) }
+            if hash != run.sub.sent { deliver(run.conn, event(run.sub.id, "message", ",\"payload\":$payload")) }
+        }
+        let again = all.with { mut list =>
+            let i = find_stream(list, run.conn) ?? return false
+            for n in 0..list[i].subs.len() {
+                if list[i].subs[n].id != run.sub.id { continue }
+                list[i].subs[n].running = false
+                list[i].subs[n].sent = hash.clone()
+                list[i].subs[n].deployment = run.sub.deployment.clone()
+                if paused { list[i].subs[n].paused = true }
+                return list[i].subs[n].dirty && !paused
+            }
+            false
+        }
+        if again { let _ = queue.try_send(Key { conn: run.conn, id: run.sub.id.clone() }) }
+    }
+    fn ping() {
+        let to: Vec<Key> = []
+        all.with { mut list => for s in list { if s.ready { to.push(Key { conn: s.conn, id: s.id.clone() }) } } }
+        for k in to { let _ = http.SseHub.push_to(k.conn, http.SseFrame.data(event(k.id, "ping", ""))) }
+    }
+    fn sign_out(key: str) {
+        let runs: Vec<Key> = []
+        all.with { mut list =>
+            for i in 0..list.len() {
+                if key == "" || list[i].key != key { continue }
+                list[i].leave()
+                if !list[i].ready { continue }
+                for n in 0..list[i].subs.len() { if mark(mut list[i].subs[n]) { runs.push(Key { conn: list[i].conn, id: list[i].subs[n].id.clone() }) } }
+            }
+        }
+        for r in runs { let _ = queue.try_send(r.clone()) }
+    }
+    fn expire(now: i64) {
+        let runs: Vec<Key> = []
+        all.with { mut list =>
+            for i in 0..list.len() {
+                if list[i].caller.account == "" || list[i].caller.until > now { continue }
+                list[i].leave()
+                if !list[i].ready { continue }
+                for n in 0..list[i].subs.len() { if mark(mut list[i].subs[n]) { runs.push(Key { conn: list[i].conn, id: list[i].subs[n].id.clone() }) } }
+            }
+        }
+        for r in runs { let _ = queue.try_send(r.clone()) }
+    }
+    fn forget(conn: http.ConnId) { all.with { mut list => if find_stream(list, conn) is .Some(i) { list[i].leave() } } }
+    fn stop() { queue.close() }
+}
+
+/// An error in the shape that every PBVex endpoint uses.
+pub fn problem(code: str, message: str, request_id: str, data: Option<Json>) -> Json {
+    let out = Json.object().with("error", .Bool(true)).with("code", Json.str(code)).with("message", Json.str(message))
+    if data is .Some(d) { out.set("data", d.clone()) }
+    out.with("requestId", Json.str(request_id))
+}
+
+/// The status and message for a category of `ApplicationError`.
+pub fn category_problem(category: str) -> (u16, str) {
+    match category {
+        "bad_request" => (400, "Bad request."), "unauthorized" => (401, "Unauthorized."), "forbidden" => (403, "Forbidden."),
+        "not_found" => (404, "Not found."), "conflict" => (409, "Conflict."), _ => (500, "Internal server error."),
+    }
+}
+
+priv fn live_problem(e: CallError, request_id: str) -> Json {
+    match e {
+        .App { category, data } => problem(category, category_problem(category).1, request_id, data),
+        .NotFound => problem("not_found", "Function not found.", request_id, .None),
+        .ArgsTooLarge => problem("bad_request", "Invalid function arguments.", request_id, .None),
+        .ReturnTooLarge => problem("internal", "Return value exceeds configured limit.", request_id, .None),
+        .Timeout => problem("internal", "Function invocation timed out.", request_id, .None),
+        .Denied => problem("internal", "Execution admission unavailable or denied; subscription paused.", request_id, .None),
+        _ => problem("internal", "Function invocation failed.", request_id, .None),
+    }
+}
+
+/// A public function of the active deployment, with the deployment. The caller releases it.
+pub fn active_deployment() -> std.sync.Shared<Deployment> needs { Backend, Loaded } fails { DeployError } {
+    let id = active_id() ?? fail DeployError { code: "internal", message: "database unavailable" }
+    if id == "" { fail DeployError { code: "not_found", message: "no active deployment" } }
+    load_deployment(id)?
+}
+
+/// Runs subscriptions until the server stops. Several of these run side by side.
+pub fn run_subscriptions(keys: KeyRing) needs { Backend, Loaded, Live } {
+    loop {
+        let run = Live.next() ?? break
+        let d = active_deployment() catch { _ => {
+            Live.finish(run, problem("not_found", "Function not found.", run.sub.request_id, .None).canonical(), .None, false)
+            continue
+        } }
+        std.sync.Shared.with(d) { d => run_subscription(d, keys, run) }
+        std.sync.Shared.release(move d)
+    }
+}
+
+priv fn run_subscription(d: Deployment, keys: KeyRing, given: LiveRun) needs { Backend, Loaded, Live } {
+    let run = given.clone()
+    let size = d.manifest.limits.return_bytes + EVENT_OVERHEAD
+    let fresh = run.sub.deployment != d.id
+    run.sub.deployment = d.id.clone()
+    let caller = run.caller.clone()
+    caller.request_id = run.sub.request_id.clone()
+    if caller.account != "" {
+        // A new password, a deletion and the like end the session of a stream that is open too.
+        match try find_account(caller.group, caller.account) {
+            .Ok(.Some(a)) if seal_of(a) == caller.seal => {},
+            .Ok(_) => { Live.forget(run.conn); caller.identity = Json.Null },
+            .Err(_) => { caller.identity = Json.Null },
+        }
+    }
+    let paused = false
+    let out: Result<Json, CallError> = try {
+        let f = d.manifest.function(run.sub.path) ?? fail CallError.NotFound
+        if f.kind != "query" || !f.public { fail CallError.NotFound }
+        call_function(d, keys, run.sub.path, run.sub.args, caller)?
+    }
+    let payload: Json = match out {
+        .Ok(v) => v,
+        .Err(e) => {
+            paused = e is .Denied
+            log_failure(e, d.manifest.function(run.sub.path), caller)
+            live_problem(e, run.sub.request_id)
+        },
+    }
+    let text = payload.canonical()
+    if text.len() > size { text = problem("internal", "Internal server error.", run.sub.request_id, .None).canonical() }
+    Live.finish(run, text, if fresh { .Some(size) } else { .None }, paused)
+}
+
+/// Logs a failure that the application didn't choose. Values of the application stay out of it, except its own error text in development.
+pub fn log_failure(e: CallError, f: Option<view Function>, caller: Caller) needs { Logs, Site } {
+    if e is .App { .. } || e is .NotFound || e is .Denied || e is .Canceled { return }
+    let fields = Json.object().with("requestId", Json.str(caller.request_id)).with("origin", Json.str(caller.origin)).with("failure", Json.str(e.kind()))
+    if f is .Some(x) { fields = fields.with("function", Json.str(x.name)).with("module", Json.str(x.module)).with("export", Json.str(x.export)).with("type", Json.str(x.kind)) }
+    fields.set("error", Json.str(e.text()))
+    Logs.write("error", "PBVex function handler failed", fields)
+}
+
+pub fn pause_ms(ms: u64) {
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1000000)
+}
+
+/// The id that the client derives for a subscription.
+pub fn subscription_id(path: str, args: Json) -> str { sha256_hex(std.bytes.of_str("v1:$path:${args.canonical()}")) }
