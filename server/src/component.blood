@@ -1,0 +1,113 @@
+/// Mount arguments and environment of components.
+namespace pbvex
+
+/// The value that a component gets for `ctx.args`, or `None` when it has none.
+pub fn component_args(m: Mount) -> Option<Json> needs { IdCheck } fails { Invalid } {
+    let .Some(validator) = m.args_validator else { return .Some(Json.object()) }
+    let value: Json = Json.Null
+    if m.args is .Some(v) { value = v.clone() } else {
+        match missing_arg(validator) {
+            .Value { value: v } => { value = v.clone() },
+            _ => { return .None },
+        }
+    }
+    .Some(normalize_value(validator, value) catch { Invalid { .. } => bad("component \"${m.path}\" mount args are invalid")? })
+}
+
+priv enum Missing { Refused, Absent, Value { value: Json } }
+
+/// What stands in for an argument that the mount leaves out.
+priv fn missing_arg(v: Json) -> Missing {
+    match v.text("type") ?? "" {
+        "optional" => .Absent,
+        "defaulted" => {
+            let .Some(d) = v.get("defaultValue") else { return .Refused }
+            .Value { value: fill_defaults(v, d) }
+        },
+        "union" => {
+            if v.get("validators") is .Some(.Arr(branches)) {
+                for b in branches {
+                    match missing_arg(b) { .Refused => {}, .Absent => { return .Absent }, .Value { value } => { return .Value { value: value.clone() } } }
+                }
+            }
+            .Refused
+        },
+        "object" => {
+            let .Some(.Obj(members)) = validator_shape(v) else { return .Refused }
+            for m in members { if missing_arg(m.value) is .Refused { return .Refused } }
+            .Value { value: fill_defaults(v, Json.object()) }
+        },
+        _ => .Refused,
+    }
+}
+
+/// Puts defaults in place of what a value leaves out, at every level.
+priv fn fill_defaults(v: Json, value: Json) -> Json {
+    match v.text("type") ?? "" {
+        "defaulted" | "optional" => if v.get("validator") is .Some(inner) { fill_defaults(inner, value) } else { value.clone() },
+        "object" => {
+            let .Some(.Obj(members)) = validator_shape(v) else { return value.clone() }
+            if !(value is .Obj(_)) { return value.clone() }
+            let out = value.clone()
+            for m in members {
+                if value.get(m.key) is .Some(item) { out.set(m.key, fill_defaults(m.value, item)) } else {
+                    if missing_arg(m.value) is .Value { value: d } { out.set(m.key, d.clone()) }
+                }
+            }
+            out
+        },
+        "array" => {
+            let .Arr(items) = value else { return value.clone() }
+            let .Some(item) = v.get("item") else { return value.clone() }
+            let out: Vec<Json> = []
+            for x in items { out.push(fill_defaults(item, x)) }
+            .Arr(out)
+        },
+        "record" => {
+            let .Obj(members) = value else { return value.clone() }
+            let .Some(item) = v.get("value") else { return value.clone() }
+            let out = Json.object()
+            for m in members { out.set(m.key, fill_defaults(item, m.value)) }
+            out
+        },
+        "union" => {
+            if v.get("validators") is .Some(.Arr(branches)) {
+                for b in branches { provide { AnyId } { if value_ok(b, value) { return fill_defaults(b, value) } } }
+            }
+            value.clone()
+        },
+        _ => value.clone(),
+    }
+}
+
+/// Looks up the environment variables that components may ask for.
+pub shareable service Vars {
+    /// The variable's value, or `None` when the operator hasn't set it.
+    fn lookup(name: str) -> Option<str> fails { Invalid }
+}
+
+/// The variables as they were when the server started.
+pub layer FixedVars(all: Map<str, str>): Vars { fn lookup(name: str) -> Option<str> { all.lookup(name) } }
+
+pub fn process_vars() -> Map<str, str> needs { std.sys.Env } {
+    let out: Map<str, str> = Map.new()
+    for (k, v) in std.sys.Env.vars() { out.insert(k.clone(), v.clone()) }
+    out
+}
+
+pub fn component_env(m: Mount) -> Json needs { Vars } fails { Invalid } {
+    let out = Json.object()
+    let .Obj(members) = m.env else { return out }
+    for b in members {
+        match b.value.text("type") ?? "" {
+            "value" => out.set(b.key, Json.str(b.value.text("value") ?? "")),
+            "envVar" => {
+                let name = b.value.text("name") ?? ""
+                let value = Vars.lookup(name) catch { Invalid { .. } => bad("component \"${m.path}\" env \"${b.key}\" is unavailable")? }
+                out.set(b.key, Json.str(value ?? bad("component \"${m.path}\" env \"${b.key}\" requires unset variable \"$name\"")?))
+            },
+            _ => { return bad("component \"${m.path}\" env \"${b.key}\" is invalid")? },
+        }
+    }
+    out
+}

@@ -1,0 +1,77 @@
+/// PBVex additions to the engine: symbols a program makes, `new` on plain functions, and
+/// `Array.prototype` readers on array-likes.
+namespace ps
+
+priv fn tpa(src: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let rt: Runtime = rt_new()
+    let out: OutcomeData = rt_eval(mut rt, src)
+    if out.ok { out.value_json.clone() } else { "E:${out.error.message}" }
+}
+
+test "programs make symbols" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Live } {
+        assert tpa("const s=Symbol('q'); const o={[s]:9}; [o[s], Object.keys(o).length, s.toString(), s.description, typeof s]") == "[9,0,\"Symbol(q)\",\"q\",\"symbol\"]"
+        assert tpa("[Symbol('a')===Symbol('a'), Symbol.for('a')===Symbol.for('a'), Symbol.keyFor(Symbol.for('a')), Symbol.for('a')===Symbol('a')]") == "[false,true,\"a\",false]"
+        assert tpa("Symbol().description === undefined") == "true"
+        assert tpa("for (let i=0;i<70000;i++) Symbol(); 1").contains("Too many symbols")
+    }
+}
+
+test "plain functions construct" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Live } {
+        assert tpa("function P(a){this.a=a}; P.prototype.g=function(){return this.a}; const p=new P(7); [p.g(), p instanceof P, p.constructor===P]") == "[7,true,true]"
+        assert tpa("function A(){this.k=1}; A.prototype.h=function(){return 1}; function B(){A.call(this)}; B.prototype=Object.create(A.prototype); B.prototype.constructor=B; const b=new B(); [b.h(), b.k, b instanceof A, b instanceof B]") == "[1,1,true,true]"
+        assert tpa("function R(){return {z:3}}; new R().z") == "3"
+        assert tpa("const f=()=>1; try { new f() } catch (e) { e.name }") == "\"TypeError\"" || tpa("const f=()=>1; new f()").contains("not a constructor")
+    }
+}
+
+test "array readers take array-likes" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Live } {
+        assert tpa("(function(){return Array.prototype.slice.call(arguments,1)})(1,2,3)") == "[2,3]"
+        assert tpa("Array.prototype.map.call({length:2,0:'a',1:'b'}, (x)=>x+x)") == "[\"aa\",\"bb\"]"
+        assert tpa("Array.prototype.push.call({length:0}, 1)").contains("incompatible receiver")
+    }
+}
+
+test "Object.setPrototypeOf changes the prototype" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Live } {
+        assert tpa("class A extends Error{}; const e=new Error('m'); [Object.setPrototypeOf(e, A.prototype)===e, e instanceof A, e.message]") == "[true,true,\"m\"]"
+        assert tpa("(()=>{ const a={}, b=Object.create(a); try { Object.setPrototypeOf(a, b); return 0 } catch (e) { return e.name } })()") == "\"TypeError\""
+        assert tpa("(()=>{ try { Object.setPrototypeOf(Object.freeze({}), {}); return 0 } catch (e) { return e.name } })()") == "\"TypeError\""
+    }
+}
+
+test "new.target is the constructor" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Live } {
+        assert tpa("function F(){this.t=new.target===F}; function g(){return new.target===undefined}; [new F().t, g()]") == "[true,true]"
+        assert tpa("class A{constructor(){this.n=new.target.name}}; class B extends A{}; class C extends A{constructor(){super();this.m=new.target===C}}; [new A().n,new B().n,new C().n,new C().m]") == "[\"A\",\"B\",\"C\",true]"
+        assert tpa("class E extends Error{constructor(d){super('x');Object.setPrototypeOf(this,new.target.prototype);this.data=d}}; const e=new E(4); [e instanceof E, e instanceof Error, e.data, e.message]") == "[true,true,4,\"x\"]"
+    }
+}
+
+test "sort without a comparator compares text" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Live } {
+        assert tpa("[10,9,1,undefined,-1].sort().map(String)") == "[\"-1\",\"1\",\"10\",\"9\",\"undefined\"]"
+        assert tpa("[true,null,'m',{},[2,1],false].sort().map(String)") == "[\"2,1\",\"[object Object]\",\"false\",\"m\",\"null\",\"true\"]"
+    }
+}
+
+test "toFixed rounds by the exact value" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Live } {
+        assert tpa("[(0.1+0.2).toFixed(20),1.45.toFixed(1),1.005.toFixed(2),2.5.toFixed(0),(-1.5).toFixed(0),0.000001.toFixed(7),123.456.toFixed(2),0..toFixed(2),1e20.toFixed(2),(0.5).toFixed(0),8.345.toFixed(2)].join()") == "\"0.30000000000000004441,1.4,1.00,3,-2,0.0000010,123.46,0.00,100000000000000000000.00,1,8.35\""
+    }
+}
+
+test "normalize" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Live } {
+        assert tpa("'Crème Brûlée ñ'.normalize('NFD').replace(/[\\u0300-\\u036f]/g,'')") == "\"Creme Brulee n\""
+        assert tpa("['e\\u0301'.normalize()==='\\u00e9','\\ud55c\\uae00'.normalize('NFD').length,'\\ufb01\\u2460'.normalize('NFKC'),'q\\u0307\\u0323'.normalize('NFC')==='q\\u0323\\u0307','\\u212b'.normalize('NFC')==='\\u00c5','abc'.normalize('NFD')]") == "[true,6,\"fi1\",true,true,\"abc\"]"
+    }
+}
+
+test "encoding undefined gives no bytes" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Live } {
+        assert tpa("[new TextEncoder().encode(undefined).length,new TextEncoder().encode().length,new TextEncoder().encode(null).length,new TextEncoder().encode('ß').length]") == "[0,0,4,2]"
+    }
+}

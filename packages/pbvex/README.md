@@ -17,7 +17,7 @@ is global for direct command access; the local package provides the
 `init` creates `pbvex/pbvex.config.ts`, a schema, example functions, and
 generated file placeholders. It minimally merges required scripts and
 dependencies into an existing `package.json`, preserves an existing
-`tsconfig.json`, and appends missing PBVex entries to `.gitignore`. It preflights
+`tsconfig.json` and `pbvex/tsconfig.json`, and appends missing PBVex entries to `.gitignore`. It preflights
 PBVex-owned scaffold paths and refuses to overwrite them; `pbvex init --force`
 explicitly replaces only those managed scaffold files.
 
@@ -27,27 +27,23 @@ explicitly replaces only those managed scaffold files.
 - `pbvex codegen`: generate `pbvex/_generated/{api,dataModel,server}.ts`.
 - `pbvex migrations create <name> --table <table>`: create a typed PBVex schema migration under `pbvex/migrations/`.
 - `pbvex migrations plan`: compare the local candidate with the active deployment schema.
-- `pbvex migrations pocketbase create <name>`: create a typed PocketBase migration under
-  `pbvex/pocketbaseMigrations/` and generate matching PocketBase declarations.
-- `pbvex typecheck`: regenerate types and run `tsc --noEmit`.
+- `pbvex typecheck`: regenerate types and check them with `pbvex/tsconfig.json`, or without it with the `tsconfig.json` of the project.
 - `pbvex build`: write `.pbvex/dist/artifact.json` and build metadata.
 - `pbvex build --check`: validate without writing deployment output.
-- `pbvex serve`: run the backend bundled by `@pbvex/server`; the admin UI is
-  disabled unless `--admin-ui` is passed.
+- `pbvex serve`: run the server bundled by `@pbvex/server`.
 - `pbvex deploy`: build, upload, and atomically activate a deployment.
+- `pbvex rollback [deploymentId]`: undo the active deployment, with its migrations,
+  and activate the one before it.
 - `pbvex dev`: for a loopback local target, start a persistent managed
   backend, perform the first deployment, then watch `pbvex/**/*.ts`,
   regenerate, and redeploy. Use `--no-backend` for an externally managed
-  server, `--no-admin-ui` to omit the development dashboard, or `--debug` to
-  include verbose PocketBase and SQL logs. PocketBase host migrations load at
-  startup from `pbvex/pocketbaseMigrations/`; `--pocketbaseMigrationsDir` is an
-  advanced explicit override.
+  server, or `--debug` for verbose logs.
 
 `pbvex init` adds `pbvex:dev`, `pbvex:serve`, `pbvex:deploy`, and
 `pbvex:typecheck` package scripts by default. Interactive runs prompt with yes
 as the default; `--no-scripts` opts out.
 
-## PBVex and PocketBase migrations
+## Migrations
 
 First-class PBVex document migrations live in `pbvex/migrations/*.ts` and are
 the default migration system for tables declared in `pbvex/schema.ts`:
@@ -72,12 +68,8 @@ no force bypass or maintenance mode. `pbvex migrations plan` is structural
 only: it reports schema changes and matching migration chains, not row/byte
 estimates. Use `--active-artifact <path>` for a validated offline source.
 
-Direct PocketBase host state uses the separate nested command
-`pbvex migrations pocketbase create <name>` and
-`pbvex/pocketbaseMigrations/`. Those JavaScript files run at backend startup,
-are not bundled in the PBVex artifact, and are not reversed by PBVex deployment
-rollback. Use host migrations for auth collections/rules, never for a table
-owned by `pbvex/schema.ts`.
+PocketBase migrations of version 0.7.1 and older do not run any more; see
+[Upgrading](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/upgrading.md).
 
 ## Configuration and credentials
 
@@ -97,9 +89,11 @@ export default {
 Deployment token resolution order is:
 
 1. `--token`.
-2. `PBVEX_<TARGET>_TOKEN`.
-3. `PBVEX_TOKEN`.
-4. `.pbvex/credentials.json` at `<target>.token`, then top-level `token`.
+2. For the `local` target, the token of the `pbvex dev` that runs in this project. It leaves
+   it in `.pbvex/dev/local/server.json`, which only you can read, and removes it at the end.
+3. `PBVEX_<TARGET>_TOKEN`.
+4. `PBVEX_TOKEN`.
+5. `.pbvex/credentials.json` at `<target>.token`, then top-level `token`.
 
 For example:
 
@@ -110,7 +104,7 @@ For example:
 }
 ```
 
-Deployment endpoints require a PocketBase superuser token. Application calls
+Deployment endpoints require a superuser token. Application calls
 may be anonymous or carry an application auth-record token.
 
 ## Authoring
@@ -152,7 +146,7 @@ await ctx.scheduler.runAfter(5 * MINUTE_MS, internal.reminders.deliver, args);
 await ctx.scheduler.runAfter(3 * DAY_MS, internal.trials.expire, args);
 ```
 
-Recurring jobs use PocketBase cron expressions in `pbvex/crons.ts`:
+Recurring jobs use cron expressions in `pbvex/crons.ts`:
 
 ```ts
 import { cronJobs } from 'pbvex/server';
@@ -183,8 +177,8 @@ Function modules may import:
 - relative TypeScript modules within the project.
 
 Node built-ins, arbitrary npm packages, CommonJS `require`, dynamic imports,
-and asset imports are rejected. Deployed functions execute inside the Go
-binary's Goja sandbox, not a Node.js process.
+and asset imports are rejected. Deployed functions execute inside the
+server's sandbox, not a Node.js process.
 
 ## Deployment artifact
 

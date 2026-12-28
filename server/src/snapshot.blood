@@ -1,0 +1,257 @@
+/// One view of the database for a whole query, however many times it reads.
+namespace pbvex
+
+/// Makes everything that is read inside see the same moment, if `on`. The transaction starts with the first
+/// read, so a query that needs no data holds nothing. Its id is kept in `at`, for `end_snapshot`.
+pub layer OneSnapshot(on: bool, at: std.sync.Atomic<u64>): sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if !on { return sql.Db.run(tx, kind, s, params, stmt_id)? }
+        if !(tx is .Auto) { fail sql.Error.Usage }
+        if at.load(.Acquire) == 0 { at.store(sql.Db.begin(.ReadOnly)?, .Release) }
+        sql.Db.run(.In(at.load(.Acquire)), kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { if on { fail sql.Error.Usage } else { sql.Db.run_batch(tx, ops)? } }
+    fn exec_script(s: str) fails { sql.Error } { if on { fail sql.Error.Usage } else { sql.Db.exec_script(s)? } }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { if on { fail sql.Error.Usage } else { sql.Db.begin(mode)? } }
+    fn commit(tx_id: u64) fails { sql.Error } { if on { fail sql.Error.Usage } else { sql.Db.commit(tx_id)? }
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } { if on { fail sql.Error.Usage } else { sql.Db.rollback(tx_id)? } }
+}
+
+/// Ends what a snapshot has started.
+pub fn end_snapshot(at: std.sync.Atomic<u64>) needs { sql.Db } {
+    let id = at.load(.Acquire)
+    if id != 0 { sql.Db.rollback(id) ?? {} }
+}
+
+// --- SQLite ---
+
+/// Ids of the transactions here have this bit, which the library's never reach.
+priv const MARK: u64 = 4611686018427387904
+/// How long a reader waits for a file that is busy.
+priv const BUSY_NS: u64 = 10000000000
+/// Readers that stay open when nobody uses them.
+priv const KEEP_READERS: u64 = 40
+
+priv struct Reader {
+    id: u64
+    db: bsqlite.Database
+}
+
+/// How long queries can join the transaction of an earlier one. After that they queue behind the mutations
+/// that wait, so that these get their turn.
+priv const JOIN_NS: u64 = 20000000
+
+/// The read transaction that queries share when the database has only one connection.
+@derive(Copy)
+priv struct Together {
+    /// 0 while there is none.
+    id: u64
+    users: u64
+    since: u64
+    /// Somebody is starting one.
+    starting: bool
+}
+
+@derive(Copy)
+priv enum Turn { Join(u64), Start, Wait }
+
+@derive(Copy)
+priv enum Left { Stranger, Others, Last }
+
+/// Whether a file can have only one connection. On Windows the library's writer locks the whole file until it
+/// closes, so a second connection never gets in.
+pub fn single_connection() -> bool { std.os.target() is .Windows }
+
+/// Joins the open read transaction or starts one. While it is open nobody can commit, so whoever joins sees the
+/// newest data.
+priv fn begin_together(all: std.sync.Mutex<Together>, wait_ns: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+    let until = std.perf.now_ns() + wait_ns
+    loop {
+        let turn: Turn = all.with { mut t =>
+            if t.id != 0 {
+                if std.perf.now_ns() - t.since > JOIN_NS { return .Wait }
+                t.users += 1
+                return .Join(t.id)
+            }
+            if t.starting { return .Wait }
+            t.starting = true
+            .Start
+        }
+        match turn {
+            .Join(id) => { return id },
+            .Wait => {
+                if std.perf.now_ns() > until { fail sql.Error.Busy }
+                pause_ms(1)
+            },
+            .Start => {
+                let made = try sql.Db.begin(.ReadOnly)
+                all.with { mut t =>
+                    t.starting = false
+                    if made is .Ok(id) { t.id = id; t.users = 1; t.since = std.perf.now_ns() }
+                }
+                return made?
+            },
+        }
+    }
+}
+
+/// Leaves the shared transaction; the last one ends it. False if the id is that of another transaction.
+priv fn end_together(all: std.sync.Mutex<Together>, id: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    let left: Left = all.with { mut t =>
+        if t.id != id || id == 0 { return .Stranger }
+        t.users -= 1
+        if t.users > 0 { return .Others }
+        t.id = 0
+        .Last
+    }
+    match left {
+        .Stranger => false,
+        .Others => true,
+        .Last => { sql.Db.rollback(id)?; true },
+    }
+}
+
+/// Gives read-only transactions a connection of their own. The library starts every transaction on the only
+/// connection that writes, where a query would wait for mutations, and they for it. There are as many
+/// readers as queries that read at the same time, and no query waits for another one.
+/// With `single` they share one transaction on the only connection instead. Then mutations wait for the queries
+/// that are running, for up to `wait_ms`.
+pub layer SqliteReaders(path: str, single: bool, wait_ms: u64): sql.Db needs { sql.Db, std.sys.Fs } {
+    let busy: std.sync.Mutex<Vec<Reader>> = std.sync.Mutex.new([])
+    defer close_readers(move busy)
+    let idle: std.sync.Mutex<Vec<Reader>> = std.sync.Mutex.new([])
+    defer close_readers(move idle)
+    let last: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(MARK)
+    let together: std.sync.Mutex<Together> = std.sync.Mutex.new(Together { id: 0, users: 0, since: 0, starting: false })
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if tx is .In(id) { if id >= MARK {
+            if !(kind is .Query) { fail sql.Error.Usage }
+            return .Rows { rows: read_rows(busy, id, s, params)? }
+        } }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if !(mode is .ReadOnly) { return sql.Db.begin(mode)? }
+        if single { return begin_together(together, wait_ms * 1000000)? }
+        let id = last.fetch_add(1, .AcqRel) + 1
+        let r = take_reader(idle, path, id)?
+        match try r.db.exec("BEGIN") {
+            .Ok(_) => {
+                busy.with { mut list => list.push(move r) }
+                id
+            },
+            .Err(_) => {
+                close_reader(move r)
+                fail sql.Error.Connection
+            },
+        }
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        if single { if end_together(together, tx_id)? { return } }
+        if tx_id >= MARK { end_read(busy, idle, tx_id) } else { sql.Db.commit(tx_id)? }
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        if single { if end_together(together, tx_id)? { return } }
+        if tx_id >= MARK { end_read(busy, idle, tx_id) } else { sql.Db.rollback(tx_id)? }
+    }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(tx_id, op, seq)? }
+}
+
+priv fn close_reader(move r: Reader) needs { std.sys.Fs } {
+    let Reader { db, .. } = move r
+    bsqlite.Database.close(move db)
+}
+
+priv fn close_readers(move all: std.sync.Mutex<Vec<Reader>>) needs { std.sys.Fs } {
+    let list = std.sync.Mutex.into_inner(move all)
+    list.drain_with { move r => close_reader(move r) }
+}
+
+/// The reader of a transaction, taken out of the list, so that reading doesn't hold up others.
+priv fn take_busy(busy: std.sync.Mutex<Vec<Reader>>, id: u64) -> Option<Reader> {
+    busy.with { mut list =>
+        for i in 0..list.len() { if list[i].id == id { return .Some(list.swap_remove(i) ?? return .None) } }
+        .None
+    }
+}
+
+priv fn take_reader(idle: std.sync.Mutex<Vec<Reader>>, path: str, id: u64) -> Reader needs { std.sys.Fs } fails { sql.Error } {
+    let spare: Option<Reader> = idle.with { mut list => list.try_pop() }
+    if move spare is .Some(r) {
+        r.id = id
+        return move r
+    }
+    let until = std.perf.now_ns() + BUSY_NS
+    let db = loop {
+        match move (try bsqlite.Database.open(path)) {
+            .Ok(d) => { break move d },
+            .Err(e) => {
+                if !(e is .Busy) || std.perf.now_ns() > until { fail if e is .Busy { sql.Error.Busy } else { sql.Error.Connection } }
+                pause_ms(1)
+            },
+        }
+    }
+    db.set_busy_timeout(std.time.millis(10000))
+    Reader { id, db: move db }
+}
+
+priv fn read_rows(busy: std.sync.Mutex<Vec<Reader>>, id: u64, s: str, params: [sql.Val]) -> sql.Rows needs { std.sys.Fs } fails { sql.Error } {
+    let given: Vec<bsqlite.OwnedVal> = []
+    for p in params {
+        given.push(match p {
+            .Null => .Null,
+            .Bool(b) => bsqlite.OwnedVal.bool(b),
+            .Int(i) => .Int(i),
+            .Real(f) => .Real(f),
+            .Text(t) => bsqlite.OwnedVal.text(t),
+            .Bytes(b) => bsqlite.OwnedVal.blob(b.view_of()),
+            .Ext { .. } => fail sql.Error.Usage,
+        })
+    }
+    let r = take_busy(busy, id) ?? fail sql.Error.Transaction
+    // A reader can meet a writer that is just changing the shared state of the file. The library's own pool
+    // waits for that too.
+    let until = std.perf.now_ns() + BUSY_NS
+    let got = loop {
+        let got = try r.db.query_params(s, given)
+        if got is .Err(e) { if e is .Busy { if std.perf.now_ns() < until { pause_ms(1); continue } } }
+        break got
+    }
+    busy.with { mut list => list.push(move r) }
+    let set = match got { .Ok(x) => x, .Err(e) => fail if e is .Busy { sql.Error.Busy } else { sql.Error.Internal } }
+    let columns: Vec<str> = []
+    for c in set.columns { columns.push(std.text.from_utf8_slice(c.name) ?? fail sql.Error.Decode) }
+    let items: Vec<sql.Record> = []
+    for i in 0..set.len() {
+        let vals: Vec<sql.Val> = []
+        for c in 0..columns.len() {
+            vals.push(match set.cell(i, c) ?? fail sql.Error.Decode {
+                .Null => .Null,
+                .Int(n) => .Int(n),
+                .Real(f) => .Real(f),
+                .Text(b) => .Text(std.text.from_utf8_slice(b) ?? fail sql.Error.Decode),
+                .Blob(b) => .Bytes(b.clone()),
+            })
+        }
+        items.push(sql.Record { vals })
+    }
+    sql.Rows { columns, items }
+}
+
+priv fn end_read(busy: std.sync.Mutex<Vec<Reader>>, idle: std.sync.Mutex<Vec<Reader>>, id: u64) needs { std.sys.Fs } {
+    let r = take_busy(busy, id) ?? return
+    let ended = try r.db.exec("ROLLBACK")
+    if ended is .Err(_) || r.db.is_poisoned() { return close_reader(move r) }
+    let spare: Option<Reader> = idle.with { mut list =>
+        if list.len() >= KEEP_READERS { return .Some(move r) }
+        list.push(move r)
+        .None
+    }
+    if move spare is .Some(x) { close_reader(move x) }
+}

@@ -1,0 +1,40 @@
+/// Timestamps as PBVex stores them: `2026-12-27 10:00:00.123Z`, which sort as text.
+namespace pbvex
+
+/// Milliseconds since 1970 in UTC.
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000000 }
+
+pub fn stamp(ms: i64) -> str {
+    let iso = iso_ms(ms)
+    "${iso[0..10]} ${iso[11..iso.len()]}"
+}
+
+/// `2026-12-27T10:00:00.123Z`.
+pub fn iso_ms(ms: i64) -> str {
+    let days = floor_div(ms, 86400000)
+    let rest = ms - days * 86400000
+    let date = std.time.format_date(std.time.civil_from_days(days))
+    "${date}T${two(rest / 3600000)}:${two(rest / 60000 % 60)}:${two(rest / 1000 % 60)}.${three(rest % 1000)}Z"
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn three(n: i64) -> str { if n < 100 { "0${two(n)}" } else { "$n" } }
+
+/// The milliseconds of a stored or ISO timestamp.
+pub fn parse_stamp(text: str) -> Option<i64> {
+    if text.len() < 20 { return .None }
+    let (day, time) = (piece(text, 0, 10) ?? return .None, piece(text, 11, text.len()) ?? return .None)
+    let t = std.time.parse_rfc3339("${day}T$time") ?? return .None
+    .Some(std.time.between(std.time.Timestamp { ns: 0 }, t).ns / 1000000)
+}
+
+/// `text[from..to]`, or `None` where that would end the process: outside of the text or inside a character.
+pub fn piece(text: str, from: u64, to: u64) -> Option<str> {
+    if from > to || to > text.len() || !text.is_char_boundary(from) || !text.is_char_boundary(to) { return .None }
+    .Some(text[from..to].clone())
+}

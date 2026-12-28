@@ -1,0 +1,166 @@
+/// Sort keys: text whose byte order is the protocol's order of values.
+///
+/// SQLite treats a missing field and `null` alike and can't order int64 or bytes in their wire form,
+/// so each document is stored with these keys and queries compare them instead of the document.
+namespace pbvex
+
+/// The keys of every declared field of a document, nested object fields included. A field has two:
+/// one that follows its validator, and one under `$eq:` that depends on the value alone.
+pub fn order_data(fields: Json, doc: Json) -> Json needs { IdCheck } fails { Invalid } {
+    let out: Vec<Member> = []
+    if fields is .Obj(shape) {
+        for f in shape { push_order(mut out, f.key, f.value, doc.get(f.key), 0)? }
+    }
+    .Obj(out)
+}
+
+priv fn push_order(mut out: Vec<Member>, path: str, validator: Json, value: Option<view Json>, depth: u64) needs { IdCheck } fails { Invalid } {
+    if depth > MAX_DEPTH { fail Invalid { message: "invalid validator" } }
+    let (key, equal): (str, str) = match value {
+        .Some(v) => (order_key(validator, v)?, generic_key(v)?),
+        .None => ("00", "00"),
+    }
+    out.push(Member { key: path.clone(), value: .Str(key) })
+    out.push(Member { key: "$$eq:$path", value: .Str(equal) })
+    let inner = unwrap_validator(validator)
+    if (inner.text("type") ?? "") != "object" || inner.size() == 1 { return }
+    let .Some(.Obj(shape)) = validator_shape(inner) else { fail Invalid { message: "invalid validator" } }
+    for f in shape {
+        let child: Option<view Json> = match value {
+            .Some(v) => v.get(f.key),
+            .None => .None,
+        }
+        push_order(mut out, "$path.${f.key}", f.value, child, depth + 1)?
+    }
+}
+
+/// The sort key of a value under its validator.
+pub fn order_key(validator: Json, value: Json) -> str needs { IdCheck } fails { Invalid } {
+    let v = unwrap_validator(validator)
+    let kind = v.text("type") ?? ""
+    if value is .Null {
+        if allows_null(v) { return "01" }
+        fail Invalid { message: "invalid null" }
+    }
+    match kind {
+        "union" => {
+            let branches = union_branches(v)?
+            // An id is text on the wire, so a genuine id takes its id branch whatever the order.
+            if value is .Str(s) {
+                if OpaqueId.parse(s) is .Some(p) {
+                    for x in branches {
+                        let inner = unwrap_validator(x)
+                        if inner.text("type") == .Some("id") && (inner.text("tableName") ?? "") == p.table && IdCheck.valid(s, p.table) {
+                            return id_order_key(p.table, p.raw)
+                        }
+                    }
+                }
+            }
+            for x in branches {
+                if (try order_key(x, value)) is .Ok(key) { return key }
+            }
+            fail Invalid { message: "invalid union value" }
+        },
+        "any" => generic_key(value)?,
+        "boolean" => if value is .Bool(_) { generic_key(value)? } else { fail Invalid { message: "invalid boolean" } },
+        "number" | "float64" => if value is .Num(_) { generic_key(value)? } else { fail Invalid { message: "invalid number" } },
+        "string" | "image" => if value is .Str(_) { generic_key(value)? } else { fail Invalid { message: "invalid string" } },
+        "id" => {
+            let table = v.text("tableName") ?? ""
+            let .Str(s) = value else { fail Invalid { message: "invalid id" } }
+            let p = OpaqueId.parse(s) ?? fail Invalid { message: "invalid id" }
+            if p.table != table || !IdCheck.valid(s, table) { fail Invalid { message: "invalid id" } }
+            id_order_key(table, p.raw)
+        },
+        "int64" => if is_special(value, "$$integer", .Some(8)) { generic_key(value)? } else { fail Invalid { message: "invalid int64" } },
+        "bytes" => if is_special(value, "$$bytes", .None) { generic_key(value)? } else { fail Invalid { message: "invalid bytes" } },
+        "literal" => match v.get("value") {
+            .Some(want) if want.canonical() == value.canonical() => generic_key(want)?,
+            _ => fail Invalid { message: "invalid literal" },
+        },
+        "" | "null" => fail Invalid { message: "invalid value" },
+        _ => complex_key(value),
+    }
+}
+
+/// The key of an id: its table and record, so it stays put when signing keys change.
+pub fn id_order_key(table: str, raw: str) -> str {
+    let b = std.bytes.of_str(table)
+    b.push(0)
+    for c in std.bytes.of_str(raw) { b.push(c) }
+    "06${hex(b)}"
+}
+
+/// The sort key of a value by itself.
+pub fn generic_key(value: Json) -> str fails { Invalid } {
+    match value {
+        .Null => "01",
+        .Bool(b) => if b { "03" } else { "02" },
+        .Num(n) => "04${hex(number_order(n))}",
+        .Str(s) => "05${hex(std.bytes.of_str(s))}",
+        .Obj(_) => {
+            if is_special(value, "$$integer", .Some(8)) {
+                let le = b64_decode(value.text("$$integer") ?? "") ?? []
+                // Little-endian two's complement, turned into big-endian with the sign bit flipped.
+                let be: Vec<u8> = []
+                for i in 0..8 { be.push(le[7 - i]) }
+                be[0] = be[0] ^ 0x80
+                return "07${hex(be)}"
+            }
+            if is_special(value, "$$bytes", .None) { return "08${hex(b64_decode(value.text("$$bytes") ?? "") ?? [])}" }
+            if value.get("$$integer") is .Some(_) || value.get("$$bytes") is .Some(_) { fail Invalid { message: "invalid value" } }
+            complex_key(value)
+        },
+        .Arr(_) => complex_key(value),
+    }
+}
+
+priv fn complex_key(value: Json) -> str { "09${hex(std.bytes.of_str(value.canonical_html()))}" }
+
+/// A double as eight bytes that sort in numeric order.
+priv fn number_order(n: f64) -> Vec<u8> {
+    let bits: u64 = if n == 0.0 { 0 } else { std.f64.to_bits(n) }
+    let flipped: u64 = if (bits >> 63) != 0 { ~bits } else { bits ^ (1u64 << 63) }
+    let out: Vec<u8> = []
+    for i in 0..8 { out.push(((flipped >> (56 - i * 8)) & 255).to_u8()) }
+    out
+}
+
+/// Whether an index can use a field: its values must be scalars with one well-defined order.
+pub fn indexable(validator: Json) -> bool {
+    let v = unwrap_validator(validator)
+    match v.text("type") ?? "" {
+        "string" | "number" | "float64" | "boolean" | "null" | "id" | "image" | "int64" | "bytes" => true,
+        "literal" => match v.get("value") {
+            .Some(.Arr(_)) | .None => false,
+            .Some(.Obj(_)) => {
+                let .Some(x) = v.get("value") else { return false }
+                is_special(x, "$$integer", .Some(8)) || is_special(x, "$$bytes", .None)
+            },
+            .Some(_) => true,
+        },
+        "union" => {
+            let branches = union_branches(v) ?? return false
+            for x in branches {
+                if !indexable(x) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn allows_null(validator: Json) -> bool {
+    let v = unwrap_validator(validator)
+    match v.text("type") ?? "" {
+        "null" | "any" => true,
+        "union" => {
+            let branches = union_branches(v) ?? return false
+            for x in branches {
+                if allows_null(x) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}

@@ -1,0 +1,485 @@
+/// Checks values against the validators in a deployment's manifest.
+///
+/// Deployment and requests share this evaluator, so an activation can't accept a document that an
+/// insert would refuse.
+namespace pbvex
+
+pub const MAX_NODES: u64 = 16384
+pub const MAX_VALUE_BYTES: u64 = 4194304
+pub const MAX_ENTRIES: u64 = 1024
+
+/// Decides whether an opaque id is genuine and belongs to a table.
+pub service IdCheck {
+    fn valid(id: str, table: str) -> bool
+}
+
+/// Accepts every well-formed id, for checks made before a database exists.
+pub layer AnyId: IdCheck {
+    fn valid(_id: str, _table: str) -> bool { true }
+}
+
+priv struct Definition {
+    name: str
+    validator: Json
+}
+
+/// The work one check has done, and the recursive types in scope.
+priv struct Budget {
+    nodes: u64 = 0
+    bytes: u64 = 0
+    legacy_ids: bool = true
+    definitions: Vec<Definition> = []
+}
+
+priv fn invalid<T>(message: str) -> T fails { Invalid } { fail Invalid { message: message.clone() } }
+
+priv fn Budget.spend(mut b: Budget, amount: u64) fails { Invalid } {
+    b.nodes += 1
+    b.bytes += amount
+    if b.nodes > MAX_NODES || b.bytes > MAX_VALUE_BYTES { fail Invalid { message: "invalid value" } }
+}
+
+priv fn Budget.definition(b: Budget, name: str) -> Option<Json> {
+    let i = b.definitions.len()
+    while i > 0 {
+        i -= 1
+        if b.definitions[i].name == name { return .Some(b.definitions[i].validator.clone()) }
+    }
+    .None
+}
+
+/// Checks one wire value and fills in defaults.
+pub fn normalize_value(validator: Json, value: Json) -> Json needs { IdCheck } fails { Invalid } {
+    let b = Budget {}
+    normalize(mut b, validator, .Some(value.clone()), 0)? ?? fail Invalid { message: "invalid value" }
+}
+
+pub fn value_ok(validator: Json, value: Json) -> bool needs { IdCheck } {
+    (try normalize_value(validator, value)) is .Ok(_)
+}
+
+/// Checks a mount argument, which can't hold an id from before components existed.
+pub fn component_value_ok(validator: Json, value: Json) -> bool {
+    provide { AnyId } {
+        let b = Budget { legacy_ids: false }
+        (try normalize(mut b, validator, .Some(value.clone()), 0)) is .Ok(.Some(_))
+    }
+}
+
+/// Checks a whole document against a table's fields, fills in defaults and refuses system fields.
+pub fn normalize_document(fields: Json, doc: Json) -> Json needs { IdCheck } fails { Invalid } {
+    let b = Budget {}
+    normalize_object(mut b, fields, doc, true, 0)?
+}
+
+priv fn normalize_object(mut b: Budget, fields: Json, doc: Json, system: bool, depth: u64) -> Json needs { IdCheck } fails { Invalid } {
+    let .Obj(members) = doc else { return invalid("invalid value")? }
+    let .Obj(shape) = fields else { return invalid("invalid validator")? }
+    if depth > MAX_DEPTH || members.len() > MAX_ENTRIES { return invalid("invalid value")? }
+    b.spend(value_size(doc))?
+    for m in members {
+        if !safe_wire_key(m.key) { return invalid("invalid value")? }
+        if system && (m.key == "_id" || m.key == "_creationTime") { return invalid("system fields are immutable")? }
+        if fields.get(m.key) is .None { return invalid("unknown field")? }
+    }
+    let out: Vec<Member> = []
+    for f in shape {
+        if !safe_wire_key(f.key) { return invalid("invalid validator")? }
+        if system && (f.key == "_id" || f.key == "_creationTime" || f.key.starts_with("_pbvex_")) {
+            return invalid("invalid validator")?
+        }
+        let given: Option<Json> = if doc.get(f.key) is .Some(v) { .Some(v.to_owned()) } else { .None }
+        if normalize(mut b, f.value, move given, depth + 1)? is .Some(v) {
+            out.push(Member { key: f.key.clone(), value: v })
+        }
+    }
+    .Obj(out)
+}
+
+/// The value to store, or `None` for an optional field that was left out.
+priv fn normalize(mut b: Budget, validator: Json, move value: Option<Json>, depth: u64) -> Option<Json> needs { IdCheck } fails { Invalid } {
+    if depth > MAX_DEPTH { return invalid("invalid value")? }
+    let kind = validator.text("type") ?? fail Invalid { message: "invalid validator" }
+    let size = validator.size()
+    match kind {
+        "optional" => {
+            let .Some(child) = validator.get("validator") else { return invalid("invalid validator")? }
+            if size != 2 { return invalid("invalid validator")? }
+            if value is .None { return .None }
+            return normalize(mut b, child, move value, depth + 1)?
+        },
+        "defaulted" => {
+            let .Some(child) = validator.get("validator") else { return invalid("invalid validator")? }
+            let .Some(fallback) = validator.get("defaultValue") else { return invalid("invalid validator")? }
+            if size != 3 { return invalid("invalid validator")? }
+            let given: Option<Json> = if value is .None { .Some(fallback.to_owned()) } else { move value }
+            return normalize(mut b, child, move given, depth + 1)?
+        },
+        "union" => {
+            let branches = union_branches(validator)?
+            for branch in branches {
+                let attempt = Budget { legacy_ids: b.legacy_ids, definitions: b.definitions.clone() }
+                let got = try normalize(mut attempt, branch, value.clone(), depth + 1)
+                b.nodes += attempt.nodes
+                b.bytes += attempt.bytes
+                if b.nodes > MAX_NODES || b.bytes > MAX_VALUE_BYTES { return invalid("invalid value")? }
+                if got is .Ok(v) { return v }
+            }
+            return invalid("invalid value")?
+        },
+        _ => {},
+    }
+    let .Some(v) = value else { return invalid("missing required field")? }
+    b.spend(value_size(v))?
+    let ok: bool = match kind {
+        "any" => {
+            if size != 1 { return invalid("invalid value")? }
+            check_wire(mut b, v, depth + 1, false)?
+            true
+        },
+        "string" => size == 1 && v is .Str(_),
+        "number" | "float64" => size == 1 && is_finite(v),
+        "boolean" => size == 1 && v is .Bool(_),
+        "null" => size == 1 && v is .Null,
+        "int64" => size == 1 && is_special(v, "$$integer", .Some(8)),
+        "bytes" => size == 1 && is_special(v, "$$bytes", .None),
+        "literal" => match validator.get("value") {
+            .Some(want) => size == 2 && wire_ok(want) && want.canonical() == v.canonical(),
+            .None => false,
+        },
+        "id" => match (validator.text("tableName"), v) {
+            (.Some(table), .Str(id)) => {
+                if size != 2 || !safe_identifier(table) { return invalid("invalid value")? }
+                match OpaqueId.parse(id) {
+                    .Some(p) => p.table == table && (b.legacy_ids || p.version == 2) && IdCheck.valid(id, table),
+                    .None => false,
+                }
+            },
+            _ => false,
+        },
+        "image" => if v is .Str(id) { image_descriptor_ok(validator) && storage_id_ok(id) } else { false },
+        "array" => {
+            let .Some(item) = validator.get("item") else { return invalid("invalid validator")? }
+            let .Arr(items) = v else { return invalid("invalid value")? }
+            if size != 2 || items.len() > MAX_ENTRIES { return invalid("invalid value")? }
+            let out: Vec<Json> = []
+            for x in items {
+                out.push(normalize(mut b, item, .Some(x.clone()), depth + 1)? ?? fail Invalid { message: "invalid value" })
+            }
+            return .Some(.Arr(out))
+        },
+        "object" => {
+            if !(v is .Obj(_)) { return invalid("invalid value")? }
+            if size == 1 {
+                check_wire(mut b, v, depth + 1, false)?
+                return .Some(v)
+            }
+            let .Some(shape) = validator_shape(validator) else { return invalid("invalid value")? }
+            if size != 2 { return invalid("invalid value")? }
+            return .Some(normalize_object(mut b, shape, v, false, depth + 1)?)
+        },
+        "record" => {
+            let .Some(key) = validator.get("key") else { return invalid("invalid validator")? }
+            let .Some(item) = validator.get("value") else { return invalid("invalid validator")? }
+            if size != 3 || !record_key_ok(key, 0) { return invalid("invalid validator")? }
+            let .Obj(members) = v else { return invalid("invalid value")? }
+            if members.len() > MAX_ENTRIES { return invalid("invalid value")? }
+            let out: Vec<Member> = []
+            for m in members {
+                if !safe_wire_key(m.key) { return invalid("invalid value")? }
+                let _ = normalize(mut b, key, .Some(Json.str(m.key)), depth + 1)?
+                let value = normalize(mut b, item, .Some(m.value.clone()), depth + 1)? ?? fail Invalid { message: "invalid value" }
+                out.push(Member { key: m.key.clone(), value })
+            }
+            return .Some(.Obj(out))
+        },
+        "recursive" => {
+            let name = validator.text("name") ?? ""
+            let .Some(child) = validator.get("validator") else { return invalid("invalid validator")? }
+            if size != 3 || !safe_identifier(name) { return invalid("invalid validator")? }
+            b.definitions.push(Definition { name, validator: child.to_owned() })
+            let got = try normalize(mut b, child, .Some(v), depth + 1)
+            let _ = b.definitions.pop() ?? fail Invalid { message: "invalid validator" }
+            return got?
+        },
+        "ref" => {
+            let .Some(target) = b.definition(validator.text("name") ?? "") else { return invalid("invalid validator")? }
+            if size != 2 { return invalid("invalid validator")? }
+            return normalize(mut b, target, .Some(v), depth + 1)?
+        },
+        _ => return invalid("invalid validator")?,
+    }
+    if ok { .Some(v) } else { invalid("invalid value")? }
+}
+
+priv fn union_branches(validator: Json) -> Vec<Json> fails { Invalid } {
+    if validator.get("validators") is .Some(.Arr(items)) {
+        if validator.size() == 2 && items.len() > 0 && items.len() <= 64 { return items.clone() }
+    }
+    fail Invalid { message: "invalid validator" }
+}
+
+/// Whether a value belongs to the protocol's value subset.
+pub fn wire_ok(value: Json) -> bool {
+    let b = Budget {}
+    (try check_wire(mut b, value, 0, true)) is .Ok(_)
+}
+
+priv fn check_wire(mut b: Budget, value: Json, depth: u64, account: bool) fails { Invalid } {
+    if depth > MAX_DEPTH { fail Invalid { message: "invalid value" } }
+    if account { b.spend(value_size(value))? }
+    match value {
+        .Num(_) => if !is_finite(value) { fail Invalid { message: "invalid value" } },
+        .Arr(items) => {
+            if items.len() > MAX_ENTRIES { fail Invalid { message: "invalid value" } }
+            for x in items { check_wire(mut b, x, depth + 1, true)? }
+        },
+        .Obj(members) => {
+            if members.len() > MAX_ENTRIES { fail Invalid { message: "invalid value" } }
+            if is_special(value, "$$integer", .Some(8)) || is_special(value, "$$bytes", .None) { return }
+            for m in members {
+                if !safe_wire_key(m.key) { fail Invalid { message: "invalid value" } }
+                check_wire(mut b, m.value, depth + 1, true)?
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Whether a validator itself is well formed.
+pub fn descriptor_ok(validator: Json) -> bool {
+    provide { AnyId } {
+        let b = Budget {}
+        check_descriptor(mut b, validator, 0)
+    }
+}
+
+priv fn check_descriptor(mut b: Budget, validator: Json, depth: u64) -> bool needs { IdCheck } {
+    if depth > MAX_DEPTH || b.nodes >= MAX_NODES { return false }
+    b.nodes += 1
+    let kind = validator.text("type") ?? return false
+    let size = validator.size()
+    match kind {
+        "string" | "number" | "float64" | "boolean" | "any" | "null" | "int64" | "bytes" => size == 1,
+        "id" => size == 2 && safe_identifier(validator.text("tableName") ?? ""),
+        "image" => image_descriptor_ok(validator),
+        "literal" => if validator.get("value") is .Some(v) { size == 2 && wire_ok(v) } else { false },
+        "array" => if validator.get("item") is .Some(v) { size == 2 && check_descriptor(mut b, v, depth + 1) } else { false },
+        "object" => {
+            if size == 1 { return true }
+            let .Some(shape) = validator_shape(validator) else { return false }
+            let .Obj(members) = shape else { return false }
+            if size != 2 || members.len() > MAX_ENTRIES { return false }
+            for m in members {
+                if !safe_wire_key(m.key) || !check_descriptor(mut b, m.value, depth + 1) { return false }
+            }
+            true
+        },
+        "record" => match (validator.get("key"), validator.get("value")) {
+            (.Some(k), .Some(v)) => size == 3 && record_key_ok(k, 0) && check_descriptor(mut b, k, depth + 1) && check_descriptor(mut b, v, depth + 1),
+            _ => false,
+        },
+        "union" => {
+            let branches = union_branches(validator) ?? return false
+            for x in branches {
+                if !check_descriptor(mut b, x, depth + 1) { return false }
+            }
+            true
+        },
+        "optional" => if validator.get("validator") is .Some(v) { size == 2 && check_descriptor(mut b, v, depth + 1) } else { false },
+        "defaulted" => match (validator.get("validator"), validator.get("defaultValue")) {
+            (.Some(child), .Some(fallback)) => {
+                if size != 3 || !check_descriptor(mut b, child, depth + 1) { return false }
+                (try normalize(mut b, child, .Some(fallback.to_owned()), depth + 1)) is .Ok(_)
+            },
+            _ => false,
+        },
+        "recursive" => {
+            let name = validator.text("name") ?? return false
+            let .Some(child) = validator.get("validator") else { return false }
+            if size != 3 || !safe_identifier(name) { return false }
+            b.definitions.push(Definition { name, validator: child.to_owned() })
+            let ok = check_descriptor(mut b, child, depth + 1)
+            let _ = b.definitions.pop() ?? return false
+            ok
+        },
+        "ref" => {
+            let name = validator.text("name") ?? return false
+            size == 2 && safe_identifier(name) && b.definition(name) is .Some(_)
+        },
+        _ => false,
+    }
+}
+
+/// The fields of a constrained object validator.
+pub fn validator_shape(validator: Json) -> Option<Json> {
+    if validator.get("shape") is .Some(s) {
+        if s is .Obj(_) { return .Some(s.to_owned()) }
+    }
+    if validator.get("fields") is .Some(s) {
+        if s is .Obj(_) { return .Some(s.to_owned()) }
+    }
+    .None
+}
+
+/// A validator without its `optional` and `defaulted` wrappers.
+pub fn unwrap_validator(validator: Json) -> Json {
+    let v = validator.clone()
+    loop {
+        let kind = v.text("type") ?? ""
+        if kind != "optional" && kind != "defaulted" { break v }
+        let next: Json = if v.get("validator") is .Some(child) { child.to_owned() } else { Json.Null }
+        v = next
+    }
+}
+
+/// The validator of a dotted field path such as `owner.name`, looking only through declared objects.
+pub fn field_validator(fields: Json, path: str) -> Option<Json> {
+    let parts = path.split(".")
+    for p in parts {
+        if !safe_wire_key(p) { return .None }
+    }
+    let .Some(first) = fields.get(parts[0]) else { return .None }
+    let v: Json = first.to_owned()
+    for i in 1..parts.len() {
+        let inner = unwrap_validator(v)
+        if (inner.text("type") ?? "") != "object" || inner.size() == 1 { return .None }
+        let .Some(shape) = validator_shape(inner) else { return .None }
+        let .Some(child) = shape.get(parts[i]) else { return .None }
+        v = child.to_owned()
+    }
+    .Some(v)
+}
+
+priv fn record_key_ok(validator: Json, depth: u64) -> bool {
+    if depth > MAX_DEPTH { return false }
+    match validator.text("type") ?? "" {
+        "string" => validator.size() == 1,
+        "literal" => validator.size() == 2 && safe_wire_key(validator.text("value") ?? ""),
+        "union" => {
+            let branches = union_branches(validator) ?? return false
+            for x in branches {
+                if !record_key_ok(x, depth + 1) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn image_descriptor_ok(validator: Json) -> bool {
+    let .Some(.Arr(thumbs)) = validator.get("thumbs") else { return false }
+    let .Some(.Arr(types)) = validator.get("mimeTypes") else { return false }
+    if validator.size() != 3 || thumbs.len() > 16 || types.len() == 0 { return false }
+    let seen: Set<str> = Set.new()
+    for t in thumbs {
+        let .Str(thumb) = t else { return false }
+        if !seen.insert(thumb.clone()) || Thumb.parse(thumb) is .None { return false }
+    }
+    let kinds: Set<str> = Set.new()
+    for t in types {
+        let .Str(kind) = t else { return false }
+        if kind != "image/gif" && kind != "image/jpeg" && kind != "image/png" && kind != "image/webp" { return false }
+        if !kinds.insert(kind.clone()) { return false }
+    }
+    true
+}
+
+/// A thumbnail size such as `100x80`, `100x0` or `100x80t`.
+@derive(Copy, Eq, Show)
+pub struct Thumb {
+    pub width: u64
+    pub height: u64
+    /// `t` and `b` crop from the top or bottom, `f` fits inside, and `0` crops from the center.
+    pub mode: u8
+}
+
+pub fn Thumb.parse(text: str) -> Option<Thumb> {
+    let x = text.find("x") ?? return .None
+    let end = text.len()
+    let mode: u8 = 0
+    if end > x + 1 {
+        let last = text.byte(end - 1)
+        if last == 't' || last == 'b' || last == 'f' {
+            mode = last
+            end -= 1
+        }
+    }
+    let width = thumb_side(text[0..x]) ?? return .None
+    let height = thumb_side(text[x + 1..end]) ?? return .None
+    if (width == 0 && height == 0) || (mode != 0 && (width == 0 || height == 0)) { return .None }
+    // 4096 on each side also keeps the area within 16 megapixels.
+    if width > 4096 || height > 4096 { return .None }
+    .Some(Thumb { width, height, mode })
+}
+
+priv fn thumb_side(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 18 { return .None }
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return .None }
+    }
+    .Some(std.num.parse_u64(text) ?? return .None)
+}
+
+pub fn storage_id_ok(id: str) -> bool {
+    if id.len() != 36 || !id.starts_with("pbv_") { return false }
+    for i in 4..36 {
+        let c = id.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// Whether a value is `{name: "<standard base64>"}`, optionally of an exact decoded length.
+pub fn is_special(value: Json, name: str, want: Option<u64>) -> bool {
+    if value.size() != 1 { return false }
+    let text = value.text(name) ?? return false
+    let bytes = b64_decode(text) ?? return false
+    if want is .Some(n) { bytes.len() == n } else { true }
+}
+
+priv fn is_finite(v: Json) -> bool {
+    if v is .Num(n) { !std.f64.is_nan(n) && n != std.f64.INFINITY && n != std.f64.NEG_INFINITY } else { false }
+}
+
+priv fn value_size(v: Json) -> u64 {
+    match v {
+        .Str(s) => s.len(),
+        .Arr(items) => items.len() + 1,
+        .Obj(members) => {
+            let n: u64 = 1
+            for m in members {
+                n += m.key.len()
+                n += match m.value {
+                    .Str(s) => s.len(),
+                    .Arr(items) => items.len(),
+                    .Obj(inner) => inner.len(),
+                    _ => 1,
+                }
+            }
+            n
+        },
+        _ => 1,
+    }
+}
+
+/// A letter, then letters, digits and underscores.
+pub fn safe_identifier(s: str) -> bool {
+    if s.len() == 0 || s.len() > 1024 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && (i == 0 || !(c == '_' || (c >= '0' && c <= '9'))) { return false }
+    }
+    true
+}
+
+/// Printable ASCII, not starting with `$`, and not a name JavaScript treats specially.
+pub fn safe_wire_key(s: str) -> bool {
+    if s.len() == 0 || s.len() > 1024 || s.byte(0) == '$' { return false }
+    if s == "__proto__" || s == "constructor" || s == "prototype" { return false }
+    for i in 0..s.len() {
+        if s.byte(i) < 0x20 || s.byte(i) > 0x7e { return false }
+    }
+    true
+}

@@ -286,12 +286,14 @@ export class Client {
             const data = JSON.parse((event as MessageEvent<string>).data) as { clientId?: string };
             if (!data.clientId) throw new Error('OAuth2 realtime connection did not return a client id');
             clientId = data.clientId;
-            await this.authRequest('/api/realtime', {
-              method: 'POST', body: { clientId, subscriptions: ['@oauth2'] }, options,
-            });
-            const authURL = new URL(provider.authURL + redirectURL);
+            let authURL = new URL(provider.authURL + redirectURL);
             authURL.searchParams.set('state', clientId);
             if (options.scopes?.length) authURL.searchParams.set('scope', options.scopes.join(' '));
+            // The page of the server that comes first ties the result to this browser. Older servers name none.
+            const ready = await this.authRequest<{ start?: string } | undefined>('/api/realtime', {
+              method: 'POST', body: { clientId, subscriptions: ['@oauth2'], url: authURL.toString() }, options,
+            });
+            if (ready?.start) authURL = new URL(ready.start, this.baseUrl);
             if (options.urlCallback) await options.urlCallback(authURL.toString());
             else if (popup) popup.location.href = authURL.toString();
             else popup = openAuthPopup(authURL.toString());

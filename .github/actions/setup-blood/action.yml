@@ -1,0 +1,29 @@
+name: Set up Blood
+description: Installs the Blood toolchain that workspace.blood pins, and what it needs to link the server
+runs:
+  using: composite
+  steps:
+    - name: Install Blood
+      shell: bash
+      run: |
+        dir="$(./scripts/blood-toolchain.sh "$RUNNER_TEMP/blood")"
+        if command -v cygpath >/dev/null; then dir="$(cygpath -w "$dir")"; fi
+        echo "$dir" >> "$GITHUB_PATH"
+
+    - name: Install Clang and musl
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends clang lld musl-dev
+
+    - name: Show versions
+      shell: bash
+      run: |
+        blood --version
+        clang --version
+
+    - name: Fetch the locked Blood packages
+      shell: bash
+      working-directory: server
+      run: blood pkg fetch

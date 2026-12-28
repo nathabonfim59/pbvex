@@ -1,0 +1,458 @@
+/// Engines: processes that run the app's JavaScript and read uploaded images.
+///
+/// Blood ends a whole process when it meets a fault such as an index out of range. The JavaScript engine and the
+/// image decoders are large and work on what others send, so they run in processes of their own. A fault there
+/// fails one call, and the server goes on. Such a process also has no environment, database or keys, and one that
+/// hangs can be stopped.
+///
+/// An engine does one thing at a time. The server writes frames to its input and reads frames from its output:
+/// the length of the content as four bytes, a kind, and the content. While JavaScript runs, the engine asks the
+/// server to do whatever `__pbvexHost` was called for, and waits for the answer.
+namespace pbvex
+
+/// A bundle that can run.
+pub struct Program {
+    /// What tells it from other bundles.
+    pub id: str
+    pub code: str
+    /// The loaded bundle, when engines are not separate processes.
+    pub here: Option<ps.Prepared>
+}
+
+/// One engine. Whoever has it is the only one who uses it.
+pub struct Engine {
+    child: std.sys.IoChild
+    /// The bundle that it has loaded, or empty.
+    program: str
+    /// What it sent and nobody has read yet.
+    inbox: std.bytes.Bytes
+    /// When it was last used.
+    used: u64
+    /// How often the work in progress asked the server for something.
+    asked: u64
+}
+
+/// What it takes to have an engine do something.
+pub bundle Workshop = { Engines, std.sys.Process, std.sys.Clock, Logs }
+
+/// The engines that are waiting for work.
+pub shareable service Engines {
+    /// Whether engines are processes. Otherwise everything runs in this one.
+    fn separate() -> bool
+    /// A waiting engine that has loaded this bundle, or else one that has loaded none.
+    fn take(program: str) -> Option<Engine>
+    fn start() -> Engine fails { std.sys.IoError }
+    fn give_back(move e: Engine)
+    /// Ends the engines that nobody has used for a while.
+    fn tidy()
+}
+
+/// Runs everything in this process, for tests.
+pub layer NoEngines: Engines needs { std.sys.Process } {
+    fn separate() -> bool { false }
+    fn take(_program: str) -> Option<Engine> { .None }
+    fn start() -> Engine fails { std.sys.IoError } { fail std.sys.io(.Denied, "engine") }
+    fn give_back(move e: Engine) { stop_engine(move e) }
+    fn tidy() {}
+}
+
+priv const MAX_WAITING: u64 = 48
+priv const IDLE_NS: u64 = 30000000000
+/// How long an engine may take to stop by itself after its time is up.
+priv const GRACE_NS: u64 = 2000000000
+priv const MAX_FRAME: u64 = 1073741824
+/// An engine that uses more memory than this ends after its answer, because memory isn't always given back.
+priv const TIRED_BYTES: u64 = 134217728
+
+pub fn stop_engine(move e: Engine) needs { std.sys.Process } {
+    let Engine { child, .. } = move e
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn stop_all(move all: std.sync.Mutex<Vec<Engine>>) needs { std.sys.Process } {
+    let list = std.sync.Mutex.into_inner(move all)
+    list.drain_with { move e => stop_engine(move e) }
+}
+
+priv fn take_at(mut v: Vec<Engine>, i: u64) -> Option<Engine> {
+    let e = v.remove(i) catch { NotFound { .. } => return .None }
+    .Some(move e)
+}
+
+/// Looks from the newest to the oldest, so that those in excess stay unused and end.
+priv fn pick(mut v: Vec<Engine>, program: str) -> Option<Engine> {
+    let blank: Option<u64> = .None
+    for k in 0..v.len_linear() {
+        let i = v.len_linear() - 1 - k
+        if v.view_linear()[i].program == program { return take_at(mut v, i) }
+        if v.view_linear()[i].program == "" && blank is .None { blank = .Some(i) }
+    }
+    if blank is .Some(i) { take_at(mut v, i) } else { .None }
+}
+
+/// The oldest engine, if there are more than `keep` or it has waited since before `before`.
+priv fn oldest(mut v: Vec<Engine>, keep: u64, before: u64) -> Option<Engine> {
+    let n = v.len_linear()
+    if n == 0 { return .None }
+    if n > keep || v.view_linear()[0].used < before { return take_at(mut v, 0) }
+    .None
+}
+
+pub layer Processes: Engines needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let waiting: std.sync.Mutex<Vec<Engine>> = std.sync.Mutex.new(Vec.new_linear<Engine>())
+    defer stop_all(move waiting)
+    fn separate() -> bool { true }
+    fn take(program: str) -> Option<Engine> { waiting.with { mut v => pick(mut v, program) } }
+    fn start() -> Engine fails { std.sys.IoError } {
+        let cmd = std.sys.command(own_program()?)
+        cmd.args.push("engine")
+        cmd.cwd = "/"
+        cmd.env = .Some([])
+        Engine { child: std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?, program: "", inbox: std.bytes.Bytes.new(), used: std.sys.Clock.now(), asked: 0 }
+    }
+    fn give_back(move e: Engine) {
+        e.used = std.sys.Clock.now()
+        let extra = waiting.with { mut v =>
+            v.push_linear(move e)
+            oldest(mut v, MAX_WAITING, 0)
+        }
+        match move extra { .Some(old) => stop_engine(move old), .None => {} }
+    }
+    fn tidy() {
+        let now = std.sys.Clock.now()
+        if now < IDLE_NS { return }
+        loop {
+            let old = waiting.with { mut v => oldest(mut v, MAX_WAITING, now - IDLE_NS) }
+            match move old { .Some(e) => stop_engine(move e), .None => break }
+        }
+    }
+}
+
+// --- the server's side ---
+
+priv fn frame(kind: u8, parts: Vec<[u8]>) -> std.bytes.Bytes {
+    let size: u64 = 0
+    for p in parts { size += p.len() }
+    let out = std.bytes.Bytes.with_capacity(size + 5)
+    out.push_u32_le(size.to_u32())
+    out.push_byte(kind)
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+/// The first frame of `inbox`, once all of it is there.
+priv fn next_frame(mut inbox: std.bytes.Bytes) -> Option<(u8, Vec<u8>)> fails { std.sys.IoError } {
+    if inbox.len() < 5 { return .None }
+    let size = std.bytes.load_u32_le(inbox.view_of(), 0).to_u64()
+    if size > MAX_FRAME { fail std.sys.io(.Invalid, "engine") }
+    if inbox.len() < size + 5 { return .None }
+    let kind = inbox.view_of()[4]
+    let content = inbox.view_of()[5..size + 5].to_vec()
+    inbox.consume(size + 5)
+    .Some((kind, content))
+}
+
+priv fn Engine.send(mut e: Engine, kind: u8, parts: Vec<[u8]>) fails { std.sys.IoError } { e.child.write_all(frame(kind, parts).view_of())? }
+
+/// Waits for a frame until `until` on the monotonic clock.
+priv fn Engine.receive(mut e: Engine, until: u64) -> (u8, Vec<u8>) needs { std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        if next_frame(mut e.inbox)? is .Some(f) { return f }
+        let now = std.sys.Clock.now()
+        if now >= until { fail std.sys.io(.TimedOut, "engine") }
+        if e.child.read_stdout_within(mut e.inbox, until - now)? == 0 { fail std.sys.io(.BrokenPipe, "engine") }
+    }
+}
+
+/// The text of a frame that the engine made. It is always UTF-8, so anything else means that the engine is broken.
+priv fn text_in(b: [u8]) -> str fails { std.sys.IoError } { std.text.from_utf8_slice(b) ?? fail std.sys.io(.Invalid, "engine") }
+
+/// Sends work to an engine and serves what it asks for until it has an answer.
+priv fn Engine.work(mut e: Engine, kind: u8, parts: Vec<[u8]>, until: u64) -> (u8, Vec<u8>) needs { ps.Host, std.sys.Clock } fails { std.sys.IoError } {
+    e.asked = 0
+    e.send(kind, parts)?
+    loop {
+        let (said, content) = e.receive(until)?
+        if said != 'H' { return (said, content) }
+        e.asked += 1
+        if content.len() < 2 || content.len() < 2 + content[1].to_u64() { fail std.sys.io(.Invalid, "engine") }
+        let at = 2 + content[1].to_u64()
+        let op = text_in(content.view_of()[2..at])?
+        let rest = content.view_of()[at..content.len()]
+        let value: ps.Value = if content[0] == 'b' { .Bytes { data: rest.to_vec() } } else { .Str { value: text_in(rest)?, utf16: [] } }
+        match ps.Host.call("__pbvexHost", [.Str { value: op, utf16: [] }, value]) {
+            .Value { value } => match value {
+                .Bytes { data } => e.send('B', [data])?,
+                .Str { value: s, .. } => e.send('V', [std.bytes.of_str(s)])?,
+                _ => e.send('V', [])?,
+            },
+            .Throw { value } => e.send('T', [std.bytes.of_str(match value { .Error { message, .. } => message.clone(), _ => "failed" })])?,
+            _ => e.send('I', [])?,
+        }
+    }
+}
+
+priv fn ps_error(kind: str, message: str) -> ps.RunError { ps.RunError { kind: kind.clone(), message: message.clone(), line: 0, column: 0, located: false, suggestions: [] } }
+
+/// Ends an engine that broke off, writes to the log what it said last, and tells what happened.
+priv fn bury(move e: Engine, cause: std.sys.IoError, doing: str) -> ps.RunError needs { std.sys.Process, Logs } {
+    let Engine { child, .. } = move e
+    if cause.kind is .TimedOut {
+        std.sys.IoChild.abort(move child)
+        Logs.write("error", "PBVex stopped an engine that didn't answer in time", Json.object().with("doing", Json.str(doing)))
+        return ps_error("TimeoutExceeded", "the time is up")
+    }
+    let said = ""
+    let end = child.wait_within(1000000000) ?? .None
+    if end is .Some(_) {
+        let out = std.bytes.Bytes.new()
+        loop {
+            let n = child.read_stderr_within(mut out, 100000000) ?? 0
+            if n == 0 || out.len() > 65536 { break }
+        }
+        said = std.text.from_utf8_slice(out.view_of()) ?? ""
+    }
+    std.sys.IoChild.abort(move child)
+    let lines = said.split("\n")
+    Logs.write("error", "PBVex engine ended unexpectedly", Json.object().with("doing", Json.str(doing)).with("reason", Json.str(if lines.len() > 0 { lines[0].clone() } else { "" })))
+    ps_error("EngineFault", "the function stopped because of a fault in the engine")
+}
+
+/// The answer to one piece of work, or why there is none. `tired` engines end instead of waiting for more.
+priv fn conclude(move e: Engine, answer: Result<(u8, Vec<u8>), std.sys.IoError>, doing: str) -> Result<Vec<u8>, ps.RunError> needs { Engines, std.sys.Process, Logs } {
+    let (kind, content) = match answer { .Ok(a) => a, .Err(cause) => return .Err(bury(move e, cause, doing)) }
+    if content.len() == 0 { return .Err(bury(move e, std.sys.io(.Invalid, "engine"), doing)) }
+    if content[0] == 't' { stop_engine(move e) } else { Engines.give_back(move e) }
+    let rest = content.view_of()[1..content.len()]
+    if kind == 'D' { return .Ok(rest.to_vec()) }
+    let text = std.text.from_utf8_slice(rest) ?? ""
+    let cut = text.find("\n") ?? 0
+    .Err(ps_error(text[0..cut].clone(), text[std.num.min(cut + 1, text.len())..text.len()].clone()))
+}
+
+priv fn number(n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(n)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// A waiting engine that still runs. One may have ended meanwhile, for example because the system was out of memory.
+priv fn take_live(program: str) -> Option<Engine> needs { Engines, std.sys.Process, Logs } {
+    loop {
+        let e = match Engines.take(program) { .Some(e) => move e, .None => return .None }
+        let end = e.child.try_wait() ?? .None
+        if end is .None { return .Some(move e) }
+        let _ = bury(move e, std.sys.io(.BrokenPipe, "engine"), "waiting")
+    }
+}
+
+/// An engine that has loaded the program.
+priv fn ready_engine(p: Program, timeout_ms: u64) -> Result<Engine, ps.RunError> needs { Workshop, ps.Host } {
+    let e = match take_live(p.id) {
+        .Some(e) => move e,
+        .None => Engines.start() catch { std.sys.IoError { .. } => {
+            Logs.write("error", "PBVex could not start an engine", Json.object())
+            return .Err(ps_error("EngineFault", "no engine could be started"))
+        } },
+    }
+    if e.program == p.id { return .Ok(move e) }
+    let answer = try e.work('L', [number(timeout_ms), std.bytes.of_str(p.code)], std.sys.Clock.now() + timeout_ms * 1000000 + GRACE_NS)
+    if answer is .Ok((kind, _)) { if kind == 'R' {
+        e.program = p.id.clone()
+        return .Ok(move e)
+    } }
+    match conclude(move e, answer, "loading") { .Ok(_) => .Err(ps_error("EngineFault", "the engine gave no answer")), .Err(why) => .Err(why) }
+}
+
+/// Loads a bundle, whose last expression is the function that `run_program` calls.
+pub fn load_program(id: str, code: str, timeout_ms: u64) -> Result<Program, ps.RunError> needs { Workshop, ps.Host } {
+    if !Engines.separate() {
+        let here = match provide { ps.InternalSecrets } { prepare_code(code, timeout_ms) } { .Ok(h) => h, .Err(e) => return .Err(e) }
+        return .Ok(Program { id: id.clone(), code: code.clone(), here: .Some(here) })
+    }
+    let p = Program { id: id.clone(), code: code.clone(), here: .None }
+    match ready_engine(p, timeout_ms) { .Ok(e) => Engines.give_back(move e), .Err(e) => return .Err(e) }
+    .Ok(p)
+}
+
+/// Calls the function of a program, and returns the text that it gives.
+pub fn run_program(p: Program, timeout_ms: u64) -> Result<str, ps.RunError> needs { Workshop, ps.Host } {
+    if p.here is .Some(h) { return provide { ps.InternalSecrets } { call_here(h, timeout_ms) } }
+    let until = std.sys.Clock.now() + timeout_ms * 1000000 + GRACE_NS
+    let e = match ready_engine(p, timeout_ms) { .Ok(e) => move e, .Err(why) => return .Err(why) }
+    let answer = try e.work('C', [number(timeout_ms)], until)
+    if answer is .Err(cause) { if e.asked == 0 && !(cause.kind is .TimedOut) {
+        // It ended before the function could do anything outside of it, so nothing happens twice.
+        let _ = bury(move e, cause, "starting a function")
+        e = match ready_engine(p, timeout_ms) { .Ok(e) => move e, .Err(why) => return .Err(why) }
+        answer = try e.work('C', [number(timeout_ms)], until)
+    } }
+    match conclude(move e, answer, "running a function") {
+        .Ok(b) => match try std.text.from_utf8(b) { .Ok(s) => .Ok(s), .Err(_) => .Err(ps_error("EngineFault", "the engine's answer is damaged")) },
+        .Err(why) => .Err(why),
+    }
+}
+
+priv layer Silent: ps.Host {
+    fn call(_name: str, _args: Vec<ps.Value>) -> ps.Return { .Interrupt }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved { .Missing { failure: ps.failure("NotFound", "none") } }
+    fn module(_name: str) -> ps.ModuleSource { .Missing { failure: ps.failure("ModuleNotFound", "none") } }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
+}
+
+priv const IMAGE_NS: u64 = 60000000000
+
+/// Has an engine do something with an image. `option` is the policy or the size.
+priv fn image_work(kind: u8, option: str, data: [u8]) -> Vec<u8> needs { Workshop } fails { FileError } {
+    let broken = FileError { code: "invalid_content", message: "the image could not be processed" }
+    let e = match take_live("") { .Some(e) => move e, .None => Engines.start() catch { std.sys.IoError { .. } => fail broken } }
+    let answer = provide { Silent } { try e.work(kind, [number(option.len()), std.bytes.of_str(option), data], std.sys.Clock.now() + IMAGE_NS) }
+    match conclude(move e, answer, "reading an image") {
+        .Ok(b) => b,
+        .Err(why) => if why.kind == "EngineFault" || why.kind == "TimeoutExceeded" { fail broken } else { fail FileError { code: why.kind, message: why.message } },
+    }
+}
+
+/// `inspect_image`, away from the server.
+pub fn check_image(data: [u8], policy: Json) -> (str, Json) needs { Workshop } fails { FileError } {
+    if !Engines.separate() { return inspect_image(data, policy)? }
+    let text = std.text.from_utf8(image_work('P', policy.encode(), data)?) ?? ""
+    let cut = text.find("\n") ?? 0
+    let details = Json.parse(text[std.num.min(cut + 1, text.len())..text.len()]) catch { Invalid { .. } => fail FileError { code: "invalid_content", message: "the image could not be processed" } }
+    (text[0..cut].clone(), details)
+}
+
+/// `make_thumb`, away from the server.
+pub fn build_thumb(data: [u8], size: str) -> Vec<u8> needs { Workshop } fails { FileError } {
+    if !Engines.separate() { return make_thumb(data, size)? }
+    image_work('S', size, data)?
+}
+
+// --- the engine's side ---
+
+priv const MAX_HEAP_BYTES: u64 = 268435456
+
+priv fn prepare_code(code: str, timeout_ms: u64) -> Result<ps.Prepared, ps.RunError> needs { ps.Host, ps.Secrets, std.sys.Clock } {
+    let size = code.len() + 1
+    let program = match ps.compile_script(ps.Script { name: "bundle.js", code: code.clone() }, false, .Some(size)) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(ps_error("CompileError", e.message)),
+    }
+    let spec = ps.run_spec_default()
+    spec.limits.timeout_ms = .Some(timeout_ms)
+    spec.limits.max_heap_bytes = .Some(MAX_HEAP_BYTES)
+    spec.globals = [.HostFn { name: "__pbvexHost" }]
+    ps.prepare(spec, program)
+}
+
+priv fn call_here(program: ps.Prepared, timeout_ms: u64) -> Result<str, ps.RunError> needs { ps.Host, ps.Secrets, std.sys.Clock } {
+    match program.call(timeout_ms).result {
+        .Done { value } => match value { .Str { value: s, .. } => .Ok(s.clone()), _ => .Err(ps_error("NotFinished", "the function did not finish")) },
+        .Failed { error } => .Err(error.clone()),
+    }
+}
+
+/// The connection to the server, from inside an engine.
+priv shareable service Wire {
+    /// The next frame, or `None` when the server is gone.
+    fn next() -> Option<(u8, Vec<u8>)>
+    fn send(kind: u8, parts: Vec<[u8]>)
+}
+
+priv fn drop_inbox(move m: std.sync.Mutex<std.bytes.Bytes>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn read_frame(mut b: std.bytes.Bytes) -> Option<(u8, Vec<u8>)> needs { std.sys.Stdio } {
+    loop {
+        let f = next_frame(mut b) catch { std.sys.IoError { .. } => return .None }
+        if f is .Some(_) { return f }
+        if (std.sys.Stdio.read_in(mut b) ?? 0) == 0 { return .None }
+    }
+}
+
+priv layer Pipes: Wire needs { std.sys.Stdio } {
+    let inbox: std.sync.Mutex<std.bytes.Bytes> = std.sync.Mutex.new(std.bytes.Bytes.new())
+    defer drop_inbox(move inbox)
+    fn next() -> Option<(u8, Vec<u8>)> { inbox.with { mut b => read_frame(mut b) } }
+    // When the server is gone, reading ends the engine.
+    fn send(kind: u8, parts: Vec<[u8]>) { std.sys.Stdio.write_out(frame(kind, parts).view_of()) ?? {} }
+}
+
+/// Passes the calls of JavaScript on to the server.
+priv layer Distant: ps.Host needs { Wire } {
+    fn call(_name: str, args: Vec<ps.Value>) -> ps.Return {
+        if hashing_call(args) is .Some(r) { return r }
+        let (op, p) = payload_of(args)
+        if op.len() > 255 { return throw("invalid value") }
+        let head: Vec<u8> = [if p is .Bytes { .. } { 'b' } else { 's' }, op.len().to_u8()]
+        match p { .Bytes { b } => Wire.send('H', [head, std.bytes.of_str(op), b]), .Text { s } => Wire.send('H', [head, std.bytes.of_str(op), std.bytes.of_str(s)]) }
+        let .Some((kind, content)) = Wire.next() else { return .Interrupt }
+        match kind {
+            'B' => bytes_back(content),
+            'V' => text_back(std.text.from_utf8(content) ?? ""),
+            'T' => throw(std.text.from_utf8(content) ?? ""),
+            _ => .Interrupt,
+        }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved { .Missing { failure: ps.failure("NotFound", "none") } }
+    fn module(_name: str) -> ps.ModuleSource { .Missing { failure: ps.failure("ModuleNotFound", "none") } }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
+}
+
+/// `t` when this process has grown too large to be used again, otherwise `f`.
+priv fn condition() -> Vec<u8> {
+    [if (std.perf.rss_bytes() ?? 0) > TIRED_BYTES { 't' } else { 'f' }]
+}
+
+priv fn hand_back(out: Result<Vec<u8>, ps.RunError>) needs { Wire } {
+    match out {
+        .Ok(b) => Wire.send('D', [condition(), b]),
+        .Err(e) => Wire.send('E', [condition(), std.bytes.of_str("${e.kind}\n${e.message}")]),
+    }
+}
+
+priv fn image_answer(kind: u8, content: Vec<u8>) -> Vec<u8> fails { FileError } {
+    let cut = 8 + std.bytes.load_u64_le(content.view_of(), 0)
+    let option = std.text.from_utf8_slice(content.view_of()[8..cut]) ?? ""
+    let data = content.view_of()[cut..content.len()]
+    if kind == 'S' { return make_thumb(data, option)? }
+    let policy = Json.parse(option) catch { Invalid { .. } => Json.Null }
+    let (found, details) = inspect_image(data, policy)?
+    std.bytes.of_str("$found\n${details.encode()}")
+}
+
+/// Has Linux end this process rather than the server when memory runs out. Elsewhere there is no such file.
+priv fn go_first() needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open("/proc/self/oom_score_adj", .WriteOnlyNoFollow) catch { _ => return }
+    std.sys.Fs.write_all(fd, std.bytes.of_str("1000")) catch { _ => {} }
+    std.sys.Fs.close(move fd) catch { _ => {} }
+}
+
+/// Works for the server until it closes the connection.
+pub fn serve_engine() needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    go_first()
+    provide { Pipes } { provide { Distant, ps.InternalSecrets } {
+        let loaded: Option<ps.Prepared> = .None
+        loop {
+            let .Some((kind, content)) = Wire.next() else { return }
+            match kind {
+                'L' => {
+                    let code = std.text.from_utf8_slice(content.view_of()[8..content.len()]) ?? ""
+                    match prepare_code(code, std.bytes.load_u64_le(content.view_of(), 0)) {
+                        .Ok(p) => { loaded = .Some(p); Wire.send('R', []) },
+                        .Err(e) => hand_back(.Err(e)),
+                    }
+                },
+                'C' => {
+                    if loaded is .Some(p) { match call_here(p, std.bytes.load_u64_le(content.view_of(), 0)) { .Ok(s) => hand_back(.Ok(std.bytes.of_str(s))), .Err(e) => hand_back(.Err(e)) } }
+                    else { hand_back(.Err(ps_error("EngineFault", "nothing is loaded"))) }
+                },
+                'P' | 'S' => match try image_answer(kind, content) { .Ok(b) => hand_back(.Ok(b)), .Err(e) => hand_back(.Err(ps_error(e.code, e.message))) },
+                _ => { return },
+            }
+        }
+    } }
+}

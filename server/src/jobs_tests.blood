@@ -1,0 +1,39 @@
+namespace pbvex
+
+test "jobs are claimed once, retried and cancelled" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        create_job_table()?
+        let now = now_ms()
+        assert claim_job()? is .None
+        let late = add_job("d", "h", "f:late", Json.object(), "root", now + 60000)?
+        let b = add_job("d", "h", "f:b", Json.object(), "root", now - 10)?
+        let a = add_job("d", "h", "f:a", Json.object(), "c1", now - 20)?
+        let first = claim_job()? ?? return
+        assert first.id == a
+        assert first.attempts == 1
+        let second = claim_job()? ?? return
+        assert second.id == b
+        assert claim_job()? is .None
+        assert next_due()? == .Some(now + 60000)
+        // Only its owner can cancel a job, and then its result is refused.
+        assert !cancel_job(a, "root")?
+        assert cancel_job(a, "c1")?
+        assert !complete_job(a, first.lease, Json.Null)?
+        assert !holds_lease(a, first.lease)?
+        postpone_job(second)?
+        let again = find_job(b)? ?? return
+        assert again.status == "pending"
+        assert again.due > now
+        assert retry_job(a)?
+        let third = claim_job()? ?? return
+        assert third.id == a
+        assert third.attempts == 1
+        assert complete_job(a, third.lease, Json.int(4))?
+        let page = list_jobs("", 2, "")?
+        assert page.num("total") == .Some(3.0)
+        assert page.text("nextCursor") is .Some(_)
+        let rest = list_jobs("", 2, page.text("nextCursor") ?? "")?
+        if rest.get("items") is .Some(.Arr(items)) { assert items.len() == 1 } else { assert false }
+        assert cancel_job(late, "")?
+    } }
+}

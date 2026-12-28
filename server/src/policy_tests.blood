@@ -1,0 +1,55 @@
+namespace pbvex
+
+/// A policy service that takes what it is told, but whose answers get lost while `mute` is set.
+priv layer Forgetful(mute: std.sync.Atomic<bool>, admits: std.sync.Atomic<u64>, phases: std.sync.Mutex<Vec<str>>): Policy {
+    fn ask(path: str, body: Json) -> Json fails { Invalid } {
+        if path == "admit" { let _ = admits.fetch_add(1, std.sync.Ordering.AcqRel) }
+        else { phases.with { mut v => v.push("${body.text("phase") ?? ""} ${body.text("eventId") ?? ""}") } }
+        if mute.load(.Acquire) { fail Invalid { message: "policy service unavailable" } }
+        if path == "admit" { return Json.object().with("allowed", .Bool(true)).with("code", Json.str("ok")).with("policyVersion", Json.str("p1")).with("reservationId", Json.str("r1")) }
+        Json.object().with("eventId", Json.str(body.text("eventId") ?? ""))
+    }
+}
+
+/// The different events in the order they first came. Repeats have the same id.
+priv fn told(phases: std.sync.Mutex<Vec<str>>) -> str {
+    phases.with { mut v =>
+        let seen: Vec<str> = []
+        for p in v { if !seen.contains(p) { seen.push(p.clone()) } }
+        let names: Vec<str> = []
+        for p in seen { names.push(p.split(" ")[0].clone()) }
+        std.text.join(names, ",")
+    }
+}
+
+priv fn lose_and_find(mute: std.sync.Atomic<bool>, admits: std.sync.Atomic<u64>, phases: std.sync.Mutex<Vec<str>>) -> str needs { std.sys.Clock, std.sys.Random } {
+    provide { Forgetful(mute, admits, phases), NoLogs } { provide { PolicyGate(true, "s") } {
+        let run = Run { id: "one", root: "", parent: "", deployment: "", function: "", space: "", kind: "query", origin: "rpc" }
+        let .Some(pass) = Gate.enter(run) else { return "no first run" }
+        mute.store(true, .Release)
+        Gate.leave(run, pass, 1000, "")
+        mute.store(false, .Release)
+        if !(Gate.enter(run) is .None) { return "check 1 failed: ${told(phases)}" }
+        Gate.settle()
+        if !(told(phases) == "started,completed") { return "check 2 failed: ${told(phases)}" }
+        if !(Gate.enter(run) is .Some(_)) { return "check 3 failed: ${told(phases)}" }
+        // An admission whose answer was lost is given back.
+        mute.store(true, .Release)
+        if !(Gate.enter(run) is .None) { return "check 4 failed: ${told(phases)}" }
+        Gate.settle()
+        mute.store(false, .Release)
+        if !(Gate.enter(run) is .None) { return "check 5 failed: ${told(phases)}" }
+        Gate.settle()
+        if !(told(phases) == "started,completed,started,released") { return "check 6 failed: ${told(phases)}" }
+        if !(Gate.enter(run) is .Some(_)) { return "check 7 failed: ${told(phases)}" }
+    } }
+    ""
+}
+
+test "functions run again once a lost report has arrived" {
+    let mute: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let admits: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let phases: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move phases) }
+    provide { std.sys.Host } { assert lose_and_find(mute, admits, phases) == "" }
+}

@@ -1,24 +1,39 @@
 ---
 name: pbvex-protocol
-description: Change or review PBVex protocol and compatibility contracts across packages/protocol, TypeScript authoring/codegen, Go manifest and wire validation, runtime bridges, shared fixtures, canonical hashes, IDs, deployment artifacts, and protocol ADRs. Use for cross-language contributor work, not ordinary application code.
+description: Change what the PBVex packages and the server have to agree on. Covers deployment manifests, validators, wire values, canonical JSON and hashes, ids, error codes, live query messages and their fixtures. Only for work in the PBVex repository.
 ---
 
-# PBVex protocol compatibility
+# What the packages and the server agree on
 
-Treat protocol changes as cross-language trust-boundary changes. A new manifest field, validator, wire value, error code, ID form, function kind, component definition, migration registration, or runtime bridge method must stay aligned across `packages/protocol`, `packages/pbvex`, Go deploy/schema/runtime code, clients, fixtures, and documentation.
+The TypeScript side is `packages/protocol`, used by the command line and the clients. The other side is in `server/src`: `manifest`, `validator`, `json`, `ids`, `order` and `realtime`. Neither trusts the other, so both check everything.
 
-Preserve canonical JSON, hashes, deterministic artifact/codegen output, strict unknown-key rejection, depth/node/byte budgets, and protocol-version behavior. Do not silently reinterpret persisted artifacts, IDs, cursors, migration history, or pinned deployment snapshots. Make compatibility or rejection explicit and test adversarial malformed input in both languages.
+A new field, validator, value, error code or kind of function needs all of these:
 
-Update shared valid/invalid fixtures and golden vectors rather than writing isolated validators that can drift. Regenerate checked-in artifacts and API docs through their owning scripts. Update the owning protocol ADRs—ADR 001 for protocol/runtime shape and ADR 002 for migration modes/lifecycle—when durable contracts change; ADRs are not substitutes for executable parity tests.
+1. `packages/protocol`, with valid and invalid cases in its tests and in `fixtures/`
+2. The bundler, the generated types and the runtime in `packages/pbvex`
+3. The server, and what functions see of it in `server/js/prelude.js`
+4. The clients, if they get to see it
+5. `conformance/app`, which the tests with a running server upload
+6. `site/docs/` and `CHANGELOG.md`
 
-Use focused tests while iterating, then run the complete protocol and backend parity gates:
+## What must not change by accident
 
-```bash
-pnpm exec turbo run test --filter=@pbvex/protocol
-pnpm exec turbo run test --filter=pbvex
-pnpm exec turbo run test --filter=@pbvex/client
-(cd backend && go test -count=1 ./internal/schema ./internal/deploy ./internal/runtime ./internal/pbvex)
-pnpm docs:api && pnpm docs:verify
+- Unknown keys are refused, and there are limits on depth and size. A manifest that one side accepts and the other refuses is a bug.
+- Canonical JSON and hashes: the id of a live query and the hash of a bundle depend on each byte. `fixtures/canonical` and `fixtures/codec` have examples.
+- What is stored: manifests of old deployments, ids, cursors, migration checksums and the snapshots of jobs have to work after an update of the server.
+- Clients and servers of different versions meet. An older client must work or get a clear error, and a newer one must work with an older server, or say so.
+
+The reasons are in [ADR 001](https://github.com/nathabonfim59/pbvex/blob/master/docs/adr/001-protocol-v1.md) for the protocol and [ADR 002](https://github.com/nathabonfim59/pbvex/blob/master/docs/adr/002-schema-migration-modes.md) for migrations. They were written for the server before 2.0.0, so where they name Go or PocketBase, look at the code.
+
+## Check a change
+
+```sh
+pnpm build
+pnpm --filter @pbvex/protocol test
+pnpm --filter pbvex test
+pnpm --filter @pbvex/client test
+(cd server && blood check && blood test src)
+pnpm docs:api
 ```
 
-Pair this skill with `pbvex-internals` for Go runtime work and `pbvex-operations` for full PR/release verification. Consult `CONTRIBUTING.md`, the protocol ADRs, and current source before assuming an older ADR example is exhaustive.
+Then the tests with a running server from the skill `pbvex-internals`, above all `fuzz.mjs` and `smoke.sh`.

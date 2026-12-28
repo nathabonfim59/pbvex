@@ -467,6 +467,8 @@ export interface UserIdentity {
 
 export interface AuthContext {
   getUserIdentity(): Promise<UserIdentity | null>;
+  /** Whether the account with this `tokenIdentifier` still exists. It is false after somebody deleted it. */
+  accountExists(tokenIdentifier: string): Promise<boolean>;
 }
 
 declare const jobIdBrand: unique symbol;
@@ -938,17 +940,17 @@ type ComponentCtx<C, Base> = Base & { readonly args: ComponentArgs<C>; readonly 
 /** Creates function factories whose contexts are typed from a component definition. */
 export function defineComponentFns<C extends TypedComponent<any, any, any>>(component: C) {
   return {
-    query: <Returns = any>(options: FunctionOptions<Record<string, never>, Returns, ComponentCtx<C, QueryCtx>>) =>
+    query: <Returns = any, Args = Record<string, never>>(options: FunctionOptions<Args, Returns, ComponentCtx<C, QueryCtx>>) =>
       createFunction('query', 'public', options, component),
-    internalQuery: <Returns = any>(options: FunctionOptions<Record<string, never>, Returns, ComponentCtx<C, QueryCtx>>) =>
+    internalQuery: <Returns = any, Args = Record<string, never>>(options: FunctionOptions<Args, Returns, ComponentCtx<C, QueryCtx>>) =>
       createFunction('query', 'internal', options, component),
-    mutation: <Returns = any>(options: FunctionOptions<Record<string, never>, Returns, ComponentCtx<C, MutationCtx>>) =>
+    mutation: <Returns = any, Args = Record<string, never>>(options: FunctionOptions<Args, Returns, ComponentCtx<C, MutationCtx>>) =>
       createFunction('mutation', 'public', options, component),
-    internalMutation: <Returns = any>(options: FunctionOptions<Record<string, never>, Returns, ComponentCtx<C, MutationCtx>>) =>
+    internalMutation: <Returns = any, Args = Record<string, never>>(options: FunctionOptions<Args, Returns, ComponentCtx<C, MutationCtx>>) =>
       createFunction('mutation', 'internal', options, component),
-    action: <Returns = any>(options: FunctionOptions<Record<string, never>, Returns, ComponentCtx<C, ActionCtx>>) =>
+    action: <Returns = any, Args = Record<string, never>>(options: FunctionOptions<Args, Returns, ComponentCtx<C, ActionCtx>>) =>
       createFunction('action', 'public', options, component),
-    internalAction: <Returns = any>(options: FunctionOptions<Record<string, never>, Returns, ComponentCtx<C, ActionCtx>>) =>
+    internalAction: <Returns = any, Args = Record<string, never>>(options: FunctionOptions<Args, Returns, ComponentCtx<C, ActionCtx>>) =>
       createFunction('action', 'internal', options, component),
   };
 }

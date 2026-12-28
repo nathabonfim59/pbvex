@@ -1,8 +1,8 @@
 {
   "name": "@pbvex/server",
-  "version": "0.7.1",
+  "version": "2.0.0",
   "type": "module",
-  "description": "Bundled PBVex backend server binaries",
+  "description": "Bundled PBVex server binaries",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -27,7 +27,7 @@
     },
     "./package.json": "./package.json"
   },
-  "files": ["bin", "dist", "README.md"],
+  "files": ["bin", "dist", "THIRD-PARTY-NOTICES.md", "README.md"],
   "scripts": {
     "build": "tsc",
     "test": "node --test tests/*.test.mjs",

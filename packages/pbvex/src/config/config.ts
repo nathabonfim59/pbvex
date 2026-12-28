@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
 import { validateImports } from '../bundler/importValidator.js';
+import { devServerToken } from '../dev/running.js';
 
 const targetSchema = z.object({
   url: z.url(),
@@ -56,7 +57,7 @@ export async function loadConfig(cwd: string, options: { target?: string; url?: 
   }
 
   const url = options.url ?? target.url;
-  const token = options.token ?? (await resolveToken(cwd, targetName));
+  const token = options.token ?? (targetName === 'local' ? devServerToken(cwd, url) : undefined) ?? (await resolveToken(cwd, targetName));
 
   return {
     ...config,

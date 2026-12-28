@@ -1,0 +1,7 @@
+namespace pbvex
+
+test "a server that keeps ending is started less and less often" {
+    let waits: Vec<u64> = []
+    for n in 1..9 { waits.push(restart_delay_ms(n)) }
+    assert waits == [0, 250, 500, 1000, 2000, 4000, 5000, 5000]
+}

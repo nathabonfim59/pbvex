@@ -1,0 +1,89 @@
+/// `ctx.http.send`: bounded requests to other servers.
+namespace pbvex
+
+/// How the server connects to others. `http.ClientFetch` would do as well, but only connects over IPv4.
+/// Connections aren't kept, so that every request looks up the address again and checks whether it is private.
+pub fn outgoing(private: bool) -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: true, allow_private_ips: private, max_idle_per_host: 0, max_idle_total: 0 } }
+
+/// Sends a request. `options` is what the handler passed, with a binary body as `{base64}`.
+pub fn send_http(options: Json) -> Json needs { http.Client } fails { Invalid } {
+    let .Obj(members) = options else { return bad("http.send expects an options object")? }
+    for m in members {
+        if m.key != "url" && m.key != "method" && m.key != "headers" && m.key != "body" && m.key != "timeoutMs" { return bad("http.send has unknown option \"${m.key}\"")? }
+    }
+    let url = options.text("url") ?? ""
+    let scheme = lower(url.clone())
+    let start: u64 = if scheme.starts_with("http://") { 7 } else if scheme.starts_with("https://") { 8 } else { 0 }
+    let host = ""
+    if start > 0 {
+        let end = url.len()
+        for c in ["/", "?", "#"] { end = std.num.min(end, url.find_from(c, start) ?? url.len()) }
+        host = url[start..end].clone()
+    }
+    if host == "" || host.contains("@") { return bad("http.send url must be an absolute http or https URL without user info")? }
+    let name = (options.text("method") ?? "").upper()
+    let method: http.Method = match name {
+        "" | "GET" => .Get, "HEAD" => .Head, "POST" => .Post, "PUT" => .Put, "PATCH" => .Patch, "DELETE" => .Delete,
+        _ => bad("http.send method \"$name\" is not supported")?,
+    }
+    let req = http.ClientRequest.new(method, url)
+    if options.get("headers") is .Some(h) {
+        match h {
+            .Null => {},
+            .Obj(list) => {
+                if list.len() > 100 { return bad("invalid http.send headers: too many headers")? }
+                for m in list {
+                    let .Str(value) = m.value else { return bad("http.send header \"${m.key}\" must be a string")? }
+                    let k = lower(m.key.clone())
+                    if k == "host" || k == "content-length" || k == "connection" || k == "transfer-encoding" { return bad("http.send header \"${m.key}\" is controlled by the runtime")? }
+                    if m.key.len() > 256 || value.len() > 8192 { return bad("invalid http.send headers: header is too large")? }
+                    req = http.ClientRequest.with_added_header(move req, m.key, value) ?? bad("invalid http.send headers: \"${m.key}\"")?
+                }
+            },
+            _ => { return bad("http.send headers must be a string map")? },
+        }
+    }
+    let body: Vec<u8> = []
+    if options.get("body") is .Some(b) {
+        match b {
+            .Null => {},
+            .Str(s) => { body = std.bytes.of_str(s) },
+            _ => { body = b64_decode(b.text("base64") ?? bad("http.send body must be a string, Uint8Array, or ArrayBuffer")?) ?? bad("http.send body must be a string, Uint8Array, or ArrayBuffer")? },
+        }
+    }
+    if body.len() > 1048576 { return bad("http.send request body exceeds 1048576 bytes")? }
+    if body.len() > 0 { req = http.ClientRequest.with_bytes_body(move req, move body) }
+    let ms: f64 = 10000.0
+    if options.get("timeoutMs") is .Some(t) {
+        if !(t is .Null) {
+            ms = options.num("timeoutMs") ?? 0.0
+            if !(ms >= 1.0 && ms <= 30000.0) || ms != ms.floor() { return bad("http.send timeoutMs must be between 1 and 30000")? }
+        }
+    }
+    let timeout = http.ClientTimeout.default()
+    timeout.total_ms = ms.to_u64()
+    req = http.ClientRequest.with_max_response_bytes(http.ClientRequest.with_timeout(move req, timeout), 4194304)
+    let res = http.Client.execute(req) catch { e => bad("http.send failed: $e")? }
+    let headers = Json.object()
+    for h in res.headers.entries() {
+        let key = canonical_header(h.name)
+        let list: Vec<Json> = []
+        if headers.get(key) is .Some(.Arr(old)) { list = old.clone() }
+        list.push(Json.str(std.text.from_utf8_slice(h.value) ?? ""))
+        headers.set(key, .Arr(list))
+    }
+    Json.object().with("statusCode", Json.int(res.status.to_i64())).with("headers", headers).with("body", Json.str(std.enc.base64_str(res.body, .Standard)))
+}
+
+/// `content-type` as `Content-Type`.
+pub fn canonical_header(name: str) -> str {
+    let out: Vec<u8> = []
+    let start = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        out.push(if !letter { b } else if start { b & 0xDF } else { b | 0x20 })
+        start = b == '-'
+    }
+    std.text.from_utf8(out) ?? name.clone()
+}

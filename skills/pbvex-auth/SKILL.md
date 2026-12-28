@@ -1,46 +1,41 @@
 ---
 name: pbvex-auth
-description: Implement or troubleshoot PBVex and PocketBase application authentication, including auth collections, signup, password, OTP, OAuth2, MFA, auth stores, refresh, impersonation, logout, SSR initialization, and server-side authorization. Use for user identity and token lifecycle work, not deployment credentials.
+description: Add or debug accounts in a PBVex app. Covers sign-up, password, code by email, second step (MFA), Google, GitHub, Discord, Microsoft and OpenID Connect, confirming addresses, password reset, sessions in the client, server rendering, and who is calling a function. Not for the token that deploys an app.
 ---
 
-# PBVex application authentication
+# Accounts in a PBVex app
 
-Keep application-record tokens separate from PocketBase superuser deployment credentials. App tokens identify an auth-collection record for calls, realtime, storage, and HTTP actions; they cannot deploy. Never ship a superuser token to a browser.
-
-## Provision and authenticate
-
-Configure each auth method on the intended PocketBase auth collection. Keep collection fields and rules reproducible with typed `pbvex/pocketbaseMigrations/` host migrations rather than dashboard-only state. OAuth2 uses PocketBase's `/api/oauth2-redirect`; `_superusers` do not support OAuth2.
-
-Use `client.auth.collection('users')` instead of hand-written auth fetches. Record creation does not sign in. Password, OTP, OAuth2, MFA completion, and `authRefresh()` save successful record auth into `client.authStore`; `AuthApiError` retains PocketBase field errors. MFA's first method returns HTTP 401 with `response.mfaId`; complete it with a different enabled method carrying that ID. Start OAuth2 popup auth from a direct user interaction; manual/mobile exchanges must preserve and verify state. Enumeration-safe email/OTP requests may return success for unknown addresses.
-
-The browser default `LocalAuthStore` persists under `pbvex_auth` and notifies live clients; outside a browser it falls back to memory. Inject `new AuthStore()` for memory-only state or a custom store for another runtime. Browser clients may be application-scoped, but SSR/server clients and auth stores must be request-scoped—never share user tokens across requests. Initialize browser-backed storage only on the client. Auth-store changes reconnect active realtime subscriptions.
-
-PocketBase tokens are stateless: logout is `client.authStore.clear()`, not a server endpoint. Use `setAuth`/`clearAuth` only for externally managed token sources; per-call auth can override either source. Refresh does not revoke an old token, and impersonation tokens are not renewable.
-
-## Authorize on the server
-
-`ctx.auth.getUserIdentity()` returns `null` or portable record identity. Store `identity.tokenIdentifier` as the durable application ownership key; do not key ownership by editable email or optional profile claims. Authentication method does not change authorization semantics. Every sensitive public function must verify ownership, membership, tenant, or role from durable data; hiding UI or possessing a valid ID/token is insufficient.
-
-Use `ApplicationError` from `pbvex/server` for expected authentication and authorization failures rather than an ordinary `Error`. `unauthorized` deterministically means HTTP 401 because authentication is required or invalid; `forbidden` means HTTP 403 because an authenticated caller is not allowed. Keep error data safe for clients:
+Every server has a group of accounts called `users`. [Sign-in](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/sign-in.md) has everything with examples, and [Permissions](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/permissions.md) what functions do with it.
 
 ```ts
-import { ApplicationError, type AuthContext, type UserIdentity } from 'pbvex/server';
-
-export async function requireIdentity(auth: AuthContext): Promise<UserIdentity> {
-  const identity = await auth.getUserIdentity();
-  if (!identity) {
-    throw new ApplicationError('unauthorized', { reason: 'authentication_required' });
-  }
-  return identity;
-}
-
-export function requireAdmin(membership: { allowsAdmin: boolean }): void {
-  if (!membership.allowsAdmin) {
-    throw new ApplicationError('forbidden', { reason: 'admin_role_required' });
-  }
-}
+const users = client.auth.collection('users');
+await users.create({ email, password, passwordConfirm: password });
+await users.authWithPassword(email, password);
 ```
 
-This helper is ordinary TypeScript and needs no validator. Each exported deployed function still declares its own `args` and `returns` and performs the operation-specific durable permission check. Use the `pbvex-backend` skill for the complete application-error contract, rollback, masking, and realtime behavior.
+`create` doesn't sign in. After signing in, the client keeps the session and sends it with every call, and live queries change to the new account.
 
-Use `docs/guides/auth.md` and PocketBase's version-matched authentication docs for complete method setup. Test auth-store persistence/clear/change behavior, failure data, token propagation, and realtime reconnection without logging tokens or secrets.
+## In functions
+
+`ctx.auth.getUserIdentity()` gives `null` or who calls. Store `tokenIdentifier`, not the email. **Being signed in is not a permission**: anybody can sign up until somebody closes it. Look at `emailVerified` if an address has to belong to the person. `ctx.auth.accountExists(tokenIdentifier)` says whether a stored account is still there: what the app stored about somebody stays when the account is deleted.
+
+Throw `ApplicationError('unauthorized', {})` when nobody is signed in, and `forbidden` when somebody is, but may not.
+
+## In the client
+
+- `client.authStore.record` is the account or `null`, `onChange` tells about changes, and `clear()` signs out.
+- In a browser the session is in `localStorage`, elsewhere in memory. On a server that renders pages, make a new `Client` for each request, with `authStore: new AuthStore()`. A shared one mixes up sessions.
+- Errors are `AuthApiError`, with `status` and `response`. A `429` means too many tries: show how long to wait, and don't try again by yourself.
+- With a second step on, the first way fails with `error.response.mfaId`. Pass that to a second, different way.
+- Call `authWithOAuth2({ provider })` directly in the click, or the browser blocks the window.
+
+## What to get right
+
+- Who can sign up and how is a setting of the server, in the [dashboard](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/dashboard.md) or its API: [Who can sign in](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/sign-in.md#who-can-sign-in-and-how). It isn't part of the code in `pbvex/`.
+- Emails need a mail server. Without one, the server only writes that into its log.
+- A page of your own for the link that confirms an address must wait for the person, and send the password too: `confirmVerification(token, { body: { password } })`. [Why](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/sign-in.md#confirming-an-email-address).
+- Asking for a password reset or a confirmation succeeds for unknown addresses too. Don't tell people whether an account exists.
+- Microsoft never says that it checked an address, so it can't open an account that already has it. Other sites haven't been tried against the real services yet.
+- Behind a proxy the server needs `--trustedProxies`. Otherwise one person who guesses passwords locks out the others.
+
+The token of an administrator can deploy, and read everything. It never belongs into a client or a page.

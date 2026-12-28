@@ -1,0 +1,204 @@
+/// The connection to a Postgres server, and what several PBVex servers on one database tell each other.
+namespace pbvex
+
+/// How many connections a server uses at most, unless it is told.
+pub const CONNECTIONS: u64 = 24
+priv const WAIT_FOR_CONNECTION_MS: u64 = 30000
+priv const LISTEN_PAUSE_MS: u64 = 20
+priv const LOOK_EVERY_MS: i64 = 5000
+priv const CONNECT_AGAIN_MS: i64 = 10000
+
+/// Bits of the news that other servers have to hear.
+priv const DATA_CHANGED: u64 = 1
+priv const JOB_ADDED: u64 = 2
+
+/// A Postgres database that can be used.
+pub struct Remote {
+    pub config: pg.Config
+    /// Whether it is PGlite, which has one session for everybody. Then there is one connection, and no other
+    /// server.
+    pub single: bool
+    pub connections: u64
+}
+
+/// Reads the address of a database. The reason that it is refused never contains the address.
+pub fn read_address(url: str) -> pg.Config fails { Invalid } {
+    pg.Config.from_url(url) catch {
+        // A reason that quotes a part of the address could show the password, which may be anywhere in one with a mistake.
+        pg.Error.Config(why) => bad(if why.contains("'") || why.contains("\"") { "invalid database address" } else { "invalid database address: $why" })?,
+        _ => bad("invalid database address")?,
+    }
+}
+
+/// Connects once, to see what is there.
+pub fn find_remote(url: str, connections: u64) -> Remote needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Invalid } {
+    let config = read_address(url)?
+    if config.application_name == "" { config.application_name = "pbvex" }
+    let place = "${config.host}:${config.port}"
+    let c = pg.connect(config) catch { e => return bad("can't connect to the database at $place: ${reason(e)}")? }
+    let found: Result<str, pg.Error> = try { first_text(mut c, "SELECT current_setting('server_version_num') || ' ' || version()")? }
+    c.close()
+    let text = match found { .Ok(t) => t.clone(), .Err(e) => bad("the database at $place doesn't answer: ${reason(e)}")? }
+    if (std.num.parse_u64(text.split(" ")[0]) ?? 0) < 130000 { return bad("the database at $place must be Postgres 13 or later")? }
+    let single = text.contains("wasm") || text.contains("emscripten") || text.contains("emcc")
+    Remote { config, single, connections: if single { 1 } else { connections } }
+}
+
+priv fn reason(e: pg.Error) -> str {
+    match e {
+        pg.Error.Server(s) => s.message.clone(),
+        pg.Error.Io(why) => why.clone(),
+        pg.Error.Config(why) => why.clone(),
+        pg.Error.Auth(why) => why.clone(),
+        pg.Error.Tls(why) => why.clone(),
+        pg.Error.Unsupported(why) => why.clone(),
+        _ => "the connection failed",
+    }
+}
+
+/// The first value that a statement gives.
+priv fn first_text(mut c: pg.Conn, s: str) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    for r in c.simple_query(s)? { for row in r.rows { if row.len() > 0 { if row[0] is .Some(b) { return std.text.from_utf8_slice(b) ?? "" } } } }
+    ""
+}
+
+pub fn Remote.pool(r: Remote) -> sql.pg.PoolConfig {
+    let p = sql.pg.PoolConfig.from_pg(r.config)
+    p.max_size = r.connections
+    p.acquire_timeout_ms = WAIT_FOR_CONNECTION_MS
+    p
+}
+
+/// Keeps other servers from setting up the same database until the transaction ends.
+pub fn alone_in_setup() needs { sql.Db } fails { sql.Error } {
+    if on_postgres() { let _ = sql.scalar<str>("SELECT pg_advisory_xact_lock(7305838)::text", [])? }
+}
+
+/// The same operations as `sql.Db`, for a database that can be there besides the one in a file.
+pub service Elsewhere {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error }
+    fn exec_script(s: str) fails { sql.Error }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error }
+    fn commit(tx_id: u64) fails { sql.Error }
+    fn rollback(tx_id: u64) fails { sql.Error }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error }
+}
+
+/// What Postgres needs besides the library's connection. Its text can't hold NUL characters, so they are
+/// replaced, which only concerns names and messages: JSON escapes those in documents. And a read-only
+/// transaction sees one moment of the database.
+pub layer PostgresRules: Elsewhere needs { sql.Db, sql.pg.Pg } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        for p in params { if p is .Text(t) { if t.contains("\0") { return sql.Db.run(tx, kind, s, clean(params), stmt_id)? } } }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if mode is .ReadOnly { sql.pg.Pg.begin_with(pg.TxOptions { isolation: .RepeatableRead, read_only: true })? } else { sql.Db.begin(mode)? }
+    }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(tx_id, op, seq)? }
+}
+
+/// Uses Postgres instead of the file if `on`. It is decided while the server runs, because the compiler makes
+/// a copy of everything that a different set of layers is given to.
+pub layer MaybePostgres(on: bool): sql.Db needs { sql.Db, Elsewhere } {
+    fn dialect() -> sql.Dialect { if on { .Postgres } else { .Sqlite } }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { if on { Elsewhere.run(tx, kind, s, params, stmt_id)? } else { sql.Db.run(tx, kind, s, params, stmt_id)? } }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { if on { Elsewhere.run_batch(tx, ops)? } else { sql.Db.run_batch(tx, ops)? } }
+    fn exec_script(s: str) fails { sql.Error } { if on { Elsewhere.exec_script(s)? } else { sql.Db.exec_script(s)? } }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { if on { Elsewhere.begin(mode)? } else { sql.Db.begin(mode)? } }
+    fn commit(tx_id: u64) fails { sql.Error } { if on { Elsewhere.commit(tx_id)? } else { sql.Db.commit(tx_id)? } }
+    fn rollback(tx_id: u64) fails { sql.Error } { if on { Elsewhere.rollback(tx_id)? } else { sql.Db.rollback(tx_id)? } }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { if on { Elsewhere.run_savepoint(tx_id, op, seq)? } else { sql.Db.run_savepoint(tx_id, op, seq)? } }
+}
+
+/// The pool for a database, or one that never connects.
+pub fn pool_for(remote: Option<Remote>) -> sql.pg.PoolConfig fails { Invalid } {
+    if remote is .Some(r) { r.pool() } else { sql.pg.PoolConfig.from_pg(read_address("postgres://none@127.0.0.1:1/none")?) }
+}
+
+priv fn clean(params: [sql.Val]) -> Vec<sql.Val> {
+    let out: Vec<sql.Val> = []
+    for p in params { out.push(if p is .Text(t) { sql.Val.Text(t.replace("\0", "\u{fffd}")) } else { p.clone() }) }
+    out
+}
+
+// --- news between servers ---
+
+/// Reruns live queries when data changes, wakes the job runners, and keeps the news for other servers.
+pub layer Bells(news: std.sync.Atomic<u64>): Signals needs { Live, Clockwork } {
+    fn changed() {
+        Live.touch()
+        let _ = news.fetch_or(DATA_CHANGED, .AcqRel)
+    }
+    fn job_added() {
+        Clockwork.wake()
+        let _ = news.fetch_or(JOB_ADDED, .AcqRel)
+    }
+    fn job_cancelled(_id: str) {}
+}
+
+/// Tells other servers on the same database what changed, and listens to them, until the server stops.
+///
+/// News is sent after a commit instead of with it, because Postgres commits transactions that notify one
+/// after another. It can get lost with a server or a connection, so every few seconds the server also looks
+/// whether anybody wrote to the database.
+pub fn trade_news(r: Remote, news: std.sync.Atomic<u64>) needs { Live, Clockwork, Logs, sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let seen = ""
+    let warned = false
+    while !Clockwork.stopping() {
+        match (try pg.connect(r.config)) {
+            .Ok(c) => {
+                warned = false
+                let _ = try hear(mut c, news, mut seen)
+                c.close()
+            },
+            .Err(_) => {},
+        }
+        if Clockwork.stopping() { return }
+        if !warned { Logs.write("warn", "PBVex lost the connection that listens to other servers", Json.object()) }
+        warned = true
+        for _ in 0..CONNECT_AGAIN_MS / 2000 {
+            for _ in 0..8 { if !Clockwork.stopping() { pause_ms(250) } }
+            look(mut seen)
+        }
+    }
+}
+
+priv fn hear(mut c: pg.Conn, news: std.sync.Atomic<u64>, mut seen: str) needs { Live, Clockwork, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { pg.Error } {
+    let me = random_hex(8) ?? "0"
+    // Channels belong to a database, which may hold several servers' tables in schemas of their own.
+    let channel = "pbvex_${sha256_hex(std.bytes.of_str(first_text(mut c, "SELECT current_schema()::text")?))[0..16]}"
+    c.listen(channel)?
+    let looked: i64 = 0
+    while !Clockwork.stopping() {
+        let (changed, added) = (false, false)
+        while c.poll_notification()? is .Some(n) {
+            let parts = n.payload.split(" ")
+            if parts.len() != 2 || parts[0] == me { continue }
+            let bits = std.num.parse_u64(parts[1]) ?? 0
+            if bits & DATA_CHANGED != 0 { changed = true }
+            if bits & JOB_ADDED != 0 { added = true }
+        }
+        if changed { Live.touch() }
+        if added { Clockwork.wake() }
+        let mine = news.swap(0, .AcqRel)
+        if mine != 0 { c.notify(channel, "$me $mine")? }
+        if now_ms() - looked >= LOOK_EVERY_MS {
+            looked = now_ms()
+            look(mut seen)
+        }
+        pause_ms(LISTEN_PAUSE_MS)
+    }
+}
+
+/// Reruns live queries if something was written to the database server since the last look.
+priv fn look(mut seen: str) needs { Live, sql.Db } {
+    let now = sql.scalar<str>("SELECT pg_snapshot_xmax(pg_current_snapshot())::text", []) ?? return
+    if seen != "" && now != seen { Live.touch() }
+    seen = now
+}

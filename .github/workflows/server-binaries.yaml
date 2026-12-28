@@ -1,0 +1,129 @@
+name: Server Binaries
+
+# Builds the server for each platform and runs an app on it there. Called by the other workflows.
+on:
+  workflow_call:
+    inputs:
+      all-platforms:
+        description: Build for every supported platform instead of only Linux x64
+        type: boolean
+        required: true
+
+permissions: {}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.all-platforms && '[
+          {"runner":"ubuntu-24.04","platform":"linux-x64"},
+          {"runner":"ubuntu-24.04-arm","platform":"linux-arm64"},
+          {"runner":"macos-15","platform":"darwin-arm64","also":"darwin-x64"},
+          {"runner":"windows-2025","platform":"win32-x64"}
+          ]' || '[{"runner":"ubuntu-24.04","platform":"linux-x64"}]') }}
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.17.0
+          package-manager-cache: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - name: Build
+        env:
+          PLATFORMS: ${{ matrix.platform }} ${{ matrix.also }}
+        run: for platform in $PLATFORMS; do ./scripts/build-server.sh "$platform"; done
+
+      - name: Build PBVex CLI
+        run: |
+          pnpm install --frozen-lockfile --filter pbvex...
+          pnpm --filter pbvex... build
+
+      - name: Run an app on the server
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          node scripts/app-smoke.mjs packages/pbvex/dist/cli/index.js bin/${{ matrix.platform }}/pbvex* "$version"
+
+      # The database has only one connection there, which queries share.
+      - name: Read and write at the same time
+        if: runner.os == 'Windows'
+        run: PBVEX_REPO="$PWD" node conformance/live/databases.mjs bin/win32-x64/pbvex.exe
+
+      - name: Break engines while they work
+        if: runner.os != 'Windows'
+        run: node conformance/live/engines.mjs "$PWD/bin/${{ matrix.platform }}/pbvex" conformance/app/artifact.json
+
+      - name: Upload binaries
+        if: ${{ !github.event.repository.private }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: server-${{ matrix.platform }}
+          path: bin
+          if-no-files-found: error
+          retention-days: 1
+
+      # Instead of an artifact: see .github/actions/download-server-binaries.
+      - name: Cache binaries
+        if: ${{ github.event.repository.private }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin
+          key: server-${{ matrix.platform }}-${{ github.run_id }}
+          enableCrossOsArchive: true
+
+  darwin-x64:
+    # Blood only cross-compiles for Intel Macs, so the binary is tried on one.
+    if: inputs.all-platforms
+    needs: build
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.17.0
+          package-manager-cache: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - name: Build PBVex CLI
+        run: |
+          pnpm install --frozen-lockfile --filter pbvex...
+          pnpm --filter pbvex... build
+
+      - name: Download binaries
+        uses: ./.github/actions/download-server-binaries
+
+      - name: Run an app on the server
+        run: |
+          node scripts/app-smoke.mjs packages/pbvex/dist/cli/index.js bin/darwin-x64/pbvex "$(node -p "require('./package.json').version")"
+
+      - name: Break engines while they work
+        run: node conformance/live/engines.mjs "$PWD/bin/darwin-x64/pbvex" conformance/app/artifact.json

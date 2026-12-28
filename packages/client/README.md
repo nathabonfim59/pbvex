@@ -24,7 +24,7 @@ const result = await client.query(api.messages.list, { userId: '123' });
 ## API
 
 - `Client` / `PBVexClient` — HTTP client for `query`, `mutation`, `action`, and realtime `watch`.
-- `client.auth.collection(name)` — native PocketBase record creation, password, OTP, OAuth2, MFA, refresh, verification, password-reset, email-change, and impersonation flows.
+- `client.auth.collection(name)` — account creation, password, OTP, OAuth2, MFA, refresh, verification, password-reset, email-change, and impersonation flows.
 - `client.authStore` — persistent browser auth state with injectable memory or custom storage.
 - `setAuth(token | provider)` / `clearAuth()` — configure Bearer tokens per-call or from a provider.
 - `FetchRealtimeTransport` — default SSE-based realtime transport with chunked parsing, envelope validation, initial streamed result, deduped fanout, and bounded reconnect.

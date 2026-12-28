@@ -1,0 +1,69 @@
+/// What an operator can configure.
+namespace pbvex
+
+pub struct Settings {
+    /// The public origin of the server, such as `https://app.example.com`, or empty.
+    pub app_url: str = ""
+    pub storage_url: str = ""
+    pub storage_path: str = "/api/pbvex/storage"
+    pub max_file_bytes: u64 = 67108864
+    /// The most active files, or 0 for no limit.
+    pub max_files: u64 = 0
+    pub token_max_bytes: u64 = 0
+    pub allowed_types: Vec<str> = []
+    pub upload_ttl_ms: i64 = 3600000
+    pub claim_ttl_ms: i64 = 300000
+    pub url_ttl_ms: i64 = 900000
+    pub public_cache_s: u64 = 300
+    pub key_rotation_ms: i64 = 86400000
+    pub key_grace_ms: i64 = 90000000
+    pub app_name: str = "Acme"
+    pub sender_name: str = "Support"
+    pub sender_address: str = "support@example.com"
+    pub smtp: Option<Smtp> = .None
+    /// Longest a function may run.
+    pub timeout_ms: u64 = 30000
+    pub dev: bool = false
+    /// Whether the database is somewhere else than in the data directory.
+    pub database_elsewhere: bool = false
+}
+
+pub struct Smtp {
+    pub host: str
+    pub port: u16
+    pub username: str
+    pub password: str
+    /// TLS from the first byte, rather than through STARTTLS.
+    pub tls: bool
+}
+
+pub shareable service Site { fn settings() -> Settings }
+
+pub layer SiteWith(settings: Settings): Site { fn settings() -> Settings { settings.clone() } }
+
+/// Events that other parts of the server wait for.
+pub shareable service Signals {
+    /// Documents, files or jobs changed, and the change is committed.
+    fn changed()
+    /// A job may be due sooner than the scheduler thinks.
+    fn job_added()
+    /// A running job was cancelled.
+    fn job_cancelled(id: str)
+}
+
+pub layer NoSignals: Signals {
+    fn changed() {}
+    fn job_added() {}
+    fn job_cancelled(_id: str) {}
+}
+
+priv fn trim_slash(s: str) -> str { if s.ends_with("/") { s[0..s.len() - 1].clone() } else { s.clone() } }
+
+/// Lowercase hex of `n` random bytes.
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } { hex(std.sys.Random.bytes(n)?) }
+
+pub fn is_hex(s: str, len: u64) -> bool {
+    if s.len() != len { return false }
+    for b in std.bytes.of_str(s) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}

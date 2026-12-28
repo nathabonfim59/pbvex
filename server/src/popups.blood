@@ -1,0 +1,140 @@
+/// Streams that wait for someone to finish signing in through another site.
+namespace pbvex
+
+priv const MAX_POPUPS: u64 = 1000
+/// How many of them one address can have.
+priv const MAX_NEAR_POPUPS: u64 = 50
+
+priv struct Popup {
+    conn: http.ConnId
+    id: str
+    address: str
+    listening: bool
+    /// Where the sign-in goes on, at the other site.
+    url: str = ""
+    /// What the browser holds that went on from the start page.
+    secret: str = ""
+    /// A result that came back in a browser without the secret, and the key that hands it over.
+    held: Option<(str, Json)> = .None
+}
+
+/// What became of a result.
+@derive(Copy)
+pub enum Returned {
+    /// Handed over.
+    Done,
+    /// Kept until somebody shows the key.
+    Held,
+    /// Nobody waits for it.
+    Lost,
+}
+
+pub shareable service Popups {
+    /// Gives 200, or 503 when there are too many and 429 when there are from this address, which is empty when it stands for many people.
+    fn begin(conn: http.ConnId, id: str, address: str) -> u16
+    /// The connection takes events now, so it hears its id.
+    fn started(conn: http.ConnId)
+    fn listen(id: str, on: bool) -> bool
+    /// Keeps the address at the other site for the start page.
+    fn prepare(id: str, url: str) -> bool
+    /// Whether the start page has somewhere to go.
+    fn prepared(id: str) -> bool
+    /// The address at the other site, for a browser that keeps the secret from now on.
+    fn leave_for(id: str, secret: str) -> Option<str>
+    /// Hands the result over, once, if it comes from the browser that has the secret. Anybody can send somebody a link
+    /// with the id of a stream of their own, and would get the code of that person. Otherwise it waits for the key.
+    fn complete(id: str, secret: str, key: str, result: Json) -> Returned
+    /// Hands over what waits for this key.
+    fn claim(id: str, key: str) -> bool
+    fn left(conn: http.ConnId)
+}
+
+priv fn result_frame(id: str, result: Json) -> http.SseFrame { http.SseFrame { event: "@oauth2", id: id.clone(), data: result.encode() } }
+
+priv fn drop_popups(move m: std.sync.Mutex<Vec<Popup>>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+pub layer LivePopups: Popups needs { http.SseHub } {
+    let all: std.sync.Mutex<Vec<Popup>> = std.sync.Mutex.new([])
+    defer drop_popups(move all)
+
+    fn begin(conn: http.ConnId, id: str, address: str) -> u16 {
+        all.with { mut list =>
+            if list.len() >= MAX_POPUPS { return 503 }
+            let n: u64 = 0
+            for p in list { if address != "" && p.address == address { n += 1 } }
+            if n >= MAX_NEAR_POPUPS { return 429 }
+            list.push(Popup { conn, id: id.clone(), address: address.clone(), listening: false })
+            200
+        }
+    }
+    fn started(conn: http.ConnId) {
+        let id = all.with { mut list =>
+            for p in list { if p.conn == conn { return p.id.clone() } }
+            ""
+        }
+        if id != "" { let _ = http.SseHub.push_to(conn, http.SseFrame { event: "PB_CONNECT", id: id.clone(), data: Json.object().with("clientId", Json.str(id)).encode() }) }
+    }
+    fn listen(id: str, on: bool) -> bool {
+        all.with { mut list =>
+            for i in 0..list.len() { if list[i].id == id { list[i].listening = on; return true } }
+            false
+        }
+    }
+    fn prepare(id: str, url: str) -> bool {
+        all.with { mut list =>
+            for i in 0..list.len() { if list[i].id == id { list[i].url = url.clone(); return true } }
+            false
+        }
+    }
+    fn prepared(id: str) -> bool {
+        all.with { mut list =>
+            for p in list { if p.id == id && p.listening && p.url != "" { return true } }
+            false
+        }
+    }
+    fn leave_for(id: str, secret: str) -> Option<str> {
+        all.with { mut list =>
+            for i in 0..list.len() { if list[i].id == id && list[i].listening && list[i].url != "" { list[i].secret = secret.clone(); return .Some(list[i].url.clone()) } }
+            .None
+        }
+    }
+    fn complete(id: str, secret: str, key: str, result: Json) -> Returned {
+        let to: Result<http.ConnId, Returned> = all.with { mut list =>
+            for i in 0..list.len() {
+                if list[i].id != id || !list[i].listening { continue }
+                if secret == "" || list[i].secret != secret {
+                    list[i].held = .Some((key.clone(), result.clone()))
+                    return .Err(.Held)
+                }
+                list[i].listening = false
+                return .Ok(list[i].conn)
+            }
+            .Err(.Lost)
+        }
+        match to {
+            .Ok(conn) => if http.SseHub.push_to(conn, result_frame(id, result)) { .Done } else { .Lost },
+            .Err(r) => r,
+        }
+    }
+    fn claim(id: str, key: str) -> bool {
+        let to: Option<(http.ConnId, Json)> = all.with { mut list =>
+            for i in 0..list.len() {
+                if list[i].id != id || !list[i].listening { continue }
+                let .Some((right, result)) = list[i].held.clone() else { return .None }
+                if right != key { return .None }
+                list[i].listening = false
+                return .Some((list[i].conn, result))
+            }
+            .None
+        }
+        if to is .Some((conn, result)) { return http.SseHub.push_to(conn, result_frame(id, result)) }
+        false
+    }
+    fn left(conn: http.ConnId) {
+        all.with { mut list =>
+            let kept: Vec<Popup> = []
+            for p in list { if p.conn != conn { kept.push(p.clone()) } }
+            list = kept
+        }
+    }
+}

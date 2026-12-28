@@ -1,0 +1,84 @@
+namespace pbvex
+
+priv fn auth_call(action: str, body: str, who: Who, token: str) -> (u16, Json) needs { sql.Db, Site, Outbox, Tries, http.Client, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let r = AuthRequest { group: "users", action: action.clone(), id: "", method: "POST", body: Json.parse(body) ?? Json.object(), who: who.clone(), token: token.clone() }
+    try { account_request(r)? } catch { AuthError { status, message, data, .. } => (status, Json.object().with("message", Json.str(message)).with("data", data.clone())) }
+}
+
+layer TestOutbox(sent: std.sync.Channel<str>): Outbox { fn post(m: Mail) { let _ = sent.try_send(m.text.clone()) } }
+
+priv fn walk_accounts(mail: std.sync.Channel<str>) needs { sql.Db, Site, Outbox, Tries, http.Client, std.sys.Clock, std.sys.Random } fails { std.Malformed, AuthError, sql.Error, std.os.Errno, Invalid } {
+    create_account_tables()?
+    let (s, r) = auth_call("records", "{\"email\":\"a@example.com\",\"password\":\"password1\",\"passwordConfirm\":\"password1\",\"name\":\"Ann\",\"odd\":1}", Who {}, "")?
+    assert s == 200
+    assert r.text("name") == .Some("Ann")
+    assert r.get("odd") is .None
+    assert r.get("password") is .None
+    let (dup, _) = auth_call("records", "{\"email\":\"a@example.com\",\"password\":\"password1\",\"passwordConfirm\":\"password1\"}", Who {}, "")?
+    assert dup == 400
+    let (wrong, _) = auth_call("auth-with-password", "{\"identity\":\"a@example.com\",\"password\":\"nope\"}", Who {}, "")?
+    assert wrong == 400
+    let (missing, _) = auth_call("auth-with-password", "{\"identity\":\"b@example.com\",\"password\":\"nope\"}", Who {}, "")?
+    assert missing == 400
+    let (ok, login) = auth_call("auth-with-password", "{\"identity\":\"a@example.com\",\"password\":\"password1\"}", Who {}, "")?
+    assert ok == 200
+    let token = login.text("token") ?? ""
+    let who = authenticate("Bearer $token")
+    assert who.key.starts_with("_pb_users_auth_/")
+    assert !who.admin
+    assert who.identity.text("name") == .Some("Ann")
+    assert authenticate("${token}x").key == ""
+    let (fresh, _) = auth_call("auth-refresh", "{}", who, token)?
+    assert fresh == 200
+    let (denied, _) = auth_call("impersonate", "{}", who, token)?
+    assert denied == 403
+    // Resetting the password ends the session.
+    let (sent, _) = auth_call("request-password-reset", "{\"email\":\"a@example.com\"}", Who {}, "")?
+    assert sent == 204
+    let text = mail.recv_timeout(1000000000).ok() ?? ""
+    assert text.starts_with("TOKEN: ")
+    let reset = text[7..text.len()].clone()
+    let (as_login, _) = auth_call("auth-refresh", "{}", authenticate(reset), reset)?
+    assert as_login == 401
+    let (done, _) = auth_call("confirm-password-reset", "{\"token\":\"$reset\",\"password\":\"password2\",\"passwordConfirm\":\"password2\"}", Who {}, "")?
+    assert done == 204
+    assert authenticate(token).key == ""
+    let (again, _) = auth_call("confirm-password-reset", "{\"token\":\"$reset\",\"password\":\"password3\",\"passwordConfirm\":\"password3\"}", Who {}, "")?
+    assert again == 400
+    // One-time codes, then a second factor.
+    let g = find_group("users")? ?? return
+    g.options.set("otp", Json.object().with("enabled", .Bool(true)).with("duration", Json.int(180)).with("length", Json.int(8)))
+    g.options.set("mfa", Json.object().with("enabled", .Bool(true)).with("duration", Json.int(600)))
+    save_group(g)?
+    let (first, step) = auth_call("auth-with-password", "{\"identity\":\"a@example.com\",\"password\":\"password2\"}", Who {}, "")?
+    assert first == 401
+    let mfa = step.text("mfaId") ?? ""
+    let (_, otp) = auth_call("request-otp", "{\"email\":\"a@example.com\"}", Who {}, "")?
+    let code = mail.recv_timeout(1000000000).ok() ?? ""
+    let digits = code[5..code.len()].clone()
+    assert digits.len() == 8
+    let id = otp.text("otpId") ?? ""
+    let (bad_code, _) = auth_call("auth-with-otp", "{\"otpId\":\"$id\",\"password\":\"x\",\"mfaId\":\"$mfa\"}", Who {}, "")?
+    assert bad_code == 400
+    let (second, full) = auth_call("auth-with-otp", "{\"otpId\":\"$id\",\"password\":\"$digits\",\"mfaId\":\"$mfa\"}", Who {}, "")?
+    assert second == 200
+    assert authenticate(full.text("token") ?? "").key != ""
+    let (reused, _) = auth_call("auth-with-otp", "{\"otpId\":\"$id\",\"password\":\"$digits\",\"mfaId\":\"$mfa\"}", Who {}, "")?
+    assert reused == 400
+    // Administrators.
+    save_admin("root@example.com", "password1234", true)?
+    let admin = AuthRequest { group: ADMINS, action: "auth-with-password", id: "", method: "POST", body: Json.parse("{\"identity\":\"root@example.com\",\"password\":\"password1234\"}")?, who: Who {}, token: "" }
+    let (_, root) = account_request(admin)?
+    let boss = authenticate(root.text("token") ?? "")
+    assert boss.admin
+    assert boss.identity is .Null
+}
+
+test "accounts sign up, sign in, refresh and reset" {
+    provide { http.Client.Host } { provide { sql.sqlite.Memory, SiteWith(Settings {}), FreeTries } {
+        let mail = std.sync.Channel.unbounded<str>()
+        let fine = try { provide { TestOutbox(mail) } { walk_accounts(mail)? }; true } catch { _ => false }
+        mail.release()
+        assert fine
+    } }
+}

@@ -1,0 +1,80 @@
+namespace pbvex
+
+priv const TEST_BUNDLE: str = r###"
+const R=globalThis.__pbvex.registerFunction, D=(name,type)=>({name,type});
+R(D('add','mutation'),async(ctx,a)=>{const id=await ctx.db.insert('t',{n:a.n});if(a.n<0)throw globalThis.__pbvex.createApplicationError('conflict',{id:7n},true,null);await ctx.scheduler.runAfter(60000,{_path:'add',_type:'mutation',_visibility:'public'},{n:1});return id});
+R(D('list','query'),async(ctx)=>(await ctx.db.query('t').withIndex('by_n',q=>q.gt('n',0)).collect()).map(d=>d.n));
+R(D('write','query'),async(ctx)=>typeof ctx.db.insert);
+R(D('act','action'),async(ctx,a)=>{await ctx.runMutation('add',{n:5});let e;try{await ctx.runMutation('add',{n:-1})}catch(x){e=x}return {l:await ctx.runQuery('list',{}),c:e.category,d:e.data,db:typeof ctx.db}});
+R(D('deep','action'),async(ctx)=>await ctx.runAction('deep',{}));
+R(D('spin','query'),()=>{for(;;){}});
+R(D('hook','httpAction'),async(ctx,req)=>new Response(await req.text()+'!',{status:201,headers:{'X-A':req.headers.get('x-in')}}));
+R(D('who','query'),async(ctx)=>(await ctx.auth.getUserIdentity())?.subject ?? 'nobody');
+let calls=0;const seen=[],byName=new Map(),table={list:[]};
+R(D('count','query'),async()=>{calls++;seen.push(calls);byName.set(calls,1);table.list.push(1);globalThis.left=(globalThis.left??0)+1;Array.prototype.extra=(Array.prototype.extra??0)+1;return [calls,seen.length,byName.size,table.list.length,globalThis.left,Array.prototype.extra]});
+R(D('dice','query'),()=>Math.random());
+R(D('clock','query'),()=>Date.now());
+"###
+
+priv fn test_function(name: str, kind: str) -> Function { Function { name: name.clone(), kind: kind.clone(), public: true, module: "pbvex/a.ts", export: name.clone(), args: .None, returns: .None, route: .None } }
+
+priv fn test_deployment(schema: Json) -> Deployment needs { Backend } fails { Invalid } {
+    let functions = [test_function("add", "mutation"), test_function("list", "query"), test_function("write", "query"), test_function("act", "action"), test_function("deep", "action"), test_function("spin", "query"), test_function("hook", "httpAction"), test_function("count", "query"), test_function("dice", "query"), test_function("clock", "query"), test_function("who", "query")]
+    let limits = Limits { upload_bytes: 1000000, args_bytes: 1000, return_bytes: 100000, timeout_ms: 2000 }
+    let list: Vec<Function> = []
+    for f in functions { list.push(f.clone()) }
+    Deployment { id: "d1", hash: "h", manifest: Manifest { id: "d1", functions: list, limits, schema: schema.clone(), mounts: [], emails: [], crons: [], migrations: [], json: Json.object() }, program: load_bundle(TEST_BUNDLE)? }
+}
+
+priv fn called(d: Deployment, keys: KeyRing, name: str, args: str, caller: Caller) -> str needs { Backend } {
+    let j = Json.parse(args) ?? Json.Null
+    let v = call_function(d, keys, name, j, caller) catch { e => { return "${e.kind()}: ${e.text()}" } }
+    v.canonical()
+}
+
+test "functions run with their database, limits and nested calls" {
+    provide { http.Client.Host } { provide { sql.sqlite.Memory, SiteWith(Settings {}), NoSignals, LocalBlobs("/tmp/none"), FixedVars(Map.new()), NoMail, OpenGate, NoLogs, NoEngines } {
+        create_system_tables()?
+        create_file_tables()?
+        create_job_table()?
+        let schema = Json.parse(r###"{"tables":[{"tableName":"t","fields":{"n":{"type":"number"}},"indexes":[{"name":"by_n","fields":["n"]}]}]}"###)?
+        if schema.get("tables") is .Some(.Arr(tables)) { for t in tables { reshape_table(ROOT_NAMESPACE, t)? } }
+        let keys = load_keys()?
+        let d = test_deployment(schema)?
+        let me = Caller { identity: Json.object().with("subject", Json.str("u1")) }
+        assert called(d, keys, "who", "{}", me) == "\"u1\""
+        assert called(d, keys, "who", "{}", Caller {}) == "\"nobody\""
+        // Every call starts from what loading left, whatever earlier calls did.
+        for _ in 0..3 { assert called(d, keys, "count", "{}", me) == "[1,1,1,1,1,1]" }
+        assert called(d, keys, "dice", "{}", me) != called(d, keys, "dice", "{}", me)
+        let first = called(d, keys, "clock", "{}", me)
+        std.sys.Clock.sleep(std.time.millis(5))
+        assert called(d, keys, "clock", "{}", me) != first
+        assert called(d, keys, "write", "{}", me) == "\"undefined\""
+        assert called(d, keys, "add", r###"{"n":2}"###, me).starts_with("\"")
+        assert sql.scalar<i64>("SELECT count(*) FROM pbvex_jobs", [])? == 1
+        // A mutation that throws leaves nothing behind, its scheduled jobs included.
+        assert called(d, keys, "add", r###"{"n":-1}"###, me) == "application_error: application error: conflict"
+        assert sql.scalar<i64>("SELECT count(*) FROM pbvex_jobs", [])? == 1
+        let acted = called(d, keys, "act", "{}", me)
+        assert acted.contains("\"l\":[2,5]")
+        assert acted.contains("\"c\":\"conflict\"")
+        assert acted.contains("\"db\":\"undefined\"")
+        assert called(d, keys, "deep", "{}", me).contains("nested call depth exceeded")
+        assert called(d, keys, "nope", "{}", me).starts_with("not_found")
+        assert called(d, keys, "spin", "{}", me).starts_with("timeout")
+        let long = "x"
+        for _ in 0..11 { long = "$long$long" }
+        assert called(d, keys, "who", Json.object().with("a", Json.str(long)).encode(), me).starts_with("argument_limit")
+        let r = call_http(d, keys, "hook", HttpIn { method: "POST", url: "http://localhost/api/pbvex/x", headers: [("X-In", "7")], body: std.bytes.of_str("hey") }, me) catch { e => { assert e.text() == ""; return } }
+        assert r.status == 201
+        assert r.body == ['h', 'e', 'y', '!']
+        assert r.headers.len() == 1
+        // A job whose lease is gone can't commit.
+        let stale = Caller { job: .Some(("x", "y")) }
+        assert called(d, keys, "add", r###"{"n":9}"###, stale).starts_with("canceled")
+        assert called(d, keys, "list", "{}", me) == "[2,5]"
+        let seen = registrations(d.program) catch { e => { assert e.text() == ""; return } }
+        if seen.get("functions") is .Some(.Arr(list)) { assert list.len() == 11 } else { assert false }
+    } }
+}

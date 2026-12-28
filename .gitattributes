@@ -1,0 +1,2 @@
+# The compiler and the checksums of embedded files need the same bytes on every system.
+* text=auto eol=lf

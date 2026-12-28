@@ -1,0 +1,183 @@
+/// The server's log: a line per event on standard error, and what was logged lately in memory for the admin API.
+namespace pbvex
+
+pub layer StderrLogs(debug: bool): Logs needs { Journal, std.sys.Stdio, std.sys.Clock } {
+    fn write(level: str, message: str, fields: Json) {
+        Journal.log(level, message, fields)
+        if level == "debug" && !debug { return }
+        let line = "${iso_ms(now_ms())} ${level.upper()} $message"
+        if fields is .Obj(members) { for m in members { line.push(" ${m.key}=${if m.value is .Str(s) { Json.str(s).encode() } else { m.value.encode() }}") } }
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+/// How much is kept, and how long one entry may be.
+pub const MAX_LINES: u64 = 5000
+pub const MAX_LINE_BYTES: u64 = 8192
+pub const MAX_LOG_BYTES: u64 = 4194304
+pub const MAX_RUNS: u64 = 2000
+
+/// Which entries to find. Zero and empty mean any.
+pub struct LogSearch {
+    /// The lowest level: `debug`, `info`, `warn` or `error`.
+    pub level: str = ""
+    pub function: str = ""
+    pub request: str = ""
+    pub text: str = ""
+    pub outcome: str = ""
+    pub after: u64 = 0
+    pub before: u64 = 0
+    pub limit: u64 = 50
+}
+
+/// The last log entries and function runs. They are gone after a restart.
+pub shareable service Journal {
+    fn log(level: str, message: str, fields: Json)
+    /// Records a run that ended. `outcome` is `ok` or a kind of `CallError`.
+    fn ran(run: Run, ms: u64, outcome: str)
+    /// The number of the newest log entry, or 0.
+    fn newest() -> u64
+    fn lines(q: LogSearch) -> Json
+    fn runs(q: LogSearch) -> Json
+}
+
+/// The last entries of a list that never ends. Entry `seq` is at `slots[seq % slots.len()]`.
+priv struct Ring<T> {
+    slots: Vec<Option<T>>
+    /// The first entry that is still there, and the next one to come.
+    first: u64 = 1
+    next: u64 = 1
+}
+
+priv struct Line { seq: u64, time: i64, rank: u64, message: str, fields: Json, size: u64 }
+
+priv struct Ended { seq: u64, time: i64, run: Run, ms: u64, outcome: str }
+
+priv struct Kept { lines: Ring<Line>, bytes: u64, runs: Ring<Ended> }
+
+priv fn empty_ring<T>(n: u64) -> Ring<T> {
+    let slots: Vec<Option<T>> = []
+    for _ in 0..n { slots.push(.None) }
+    Ring { slots }
+}
+
+priv const LEVELS: [str; 4] = ["debug", "info", "warn", "error"]
+
+/// How high a level is, or `None` when there is no such level.
+pub fn level_rank(level: str) -> Option<u64> {
+    for i in 0..LEVELS.len() { if LEVELS[i] == level { return .Some(i) } }
+    .None
+}
+
+pub fn cut_text(s: str, max: u64) -> str { if s.len() > max { "${s[0..s.floor_char_boundary(max)]}…" } else { s.clone() } }
+
+/// Shortens what is long, so that one entry can't push out all others.
+priv fn small_fields(fields: Json) -> Json {
+    if fields.encode().len() <= MAX_LINE_BYTES { return fields.clone() }
+    let out = Json.object()
+    if fields is .Obj(members) {
+        for m in members {
+            if out.size() >= 16 { break }
+            out.set(cut_text(m.key, 64), match m.value { .Str(s) => Json.str(cut_text(s, 1024)), .Arr(_) | .Obj(_) => Json.str(cut_text(m.value.encode(), 1024)), _ => m.value.clone() })
+        }
+    }
+    out
+}
+
+priv fn drop_kept(move m: std.sync.Mutex<Kept>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn Kept.drop_oldest(mut k: Kept) {
+    let at = k.lines.first % MAX_LINES
+    if k.lines.slots[at] is .Some(old) { k.bytes -= old.size }
+    k.lines.slots[at] = .None
+    k.lines.first += 1
+}
+
+priv fn seq_or_null(ok: bool, n: u64) -> Json { if ok { Json.int(n.to_i64()) } else { Json.Null } }
+
+/// Between which numbers to look: from the first on, and before the second.
+priv fn window(q: LogSearch, first: u64, next: u64) -> (u64, u64) {
+    (std.num.max(first, q.after + 1), if q.before > 0 { std.num.min(next, q.before) } else { next })
+}
+
+pub layer MemoryJournal: Journal needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let stream: str = random_hex(8)?
+    let kept: std.sync.Mutex<Kept> = std.sync.Mutex.new(Kept { lines: empty_ring<Line>(MAX_LINES), bytes: 0, runs: empty_ring<Ended>(MAX_RUNS) })
+    defer drop_kept(move kept)
+    fn log(level: str, message: str, fields: Json) {
+        let line = Line { seq: 0, time: now_ms(), rank: level_rank(level) ?? 1, message: cut_text(message, MAX_LINE_BYTES), fields: small_fields(fields), size: 0 }
+        line.size = line.message.len() + line.fields.encode().len() + 64
+        kept.with { mut k =>
+            while k.lines.first < k.lines.next && (k.bytes + line.size > MAX_LOG_BYTES || k.lines.next - k.lines.first >= MAX_LINES) { k.drop_oldest() }
+            line.seq = k.lines.next
+            k.bytes += line.size
+            k.lines.slots[line.seq % MAX_LINES] = .Some(line.clone())
+            k.lines.next += 1
+        }
+    }
+    fn ran(run: Run, ms: u64, outcome: str) {
+        let e = Ended { seq: 0, time: now_ms(), run: run.clone(), ms, outcome: outcome.clone() }
+        kept.with { mut k =>
+            e.seq = k.runs.next
+            k.runs.slots[e.seq % MAX_RUNS] = .Some(e.clone())
+            k.runs.next += 1
+            if k.runs.next - k.runs.first > MAX_RUNS { k.runs.first += 1 }
+        }
+    }
+    fn newest() -> u64 { kept.with { mut k => k.lines.next - 1 } }
+    fn lines(q: LogSearch) -> Json {
+        let want = lower(q.text)
+        let rank = level_rank(q.level) ?? 0
+        let found: Vec<Line> = []
+        let (first, next) = kept.with { mut k =>
+            let (low, high) = window(q, k.lines.first, k.lines.next)
+            let i = high
+            while i > low && found.len() < q.limit {
+                i -= 1
+                let .Some(x) = k.lines.slots[i % MAX_LINES] else { continue }
+                if x.rank < rank { continue }
+                if q.function != "" && x.fields.text("function") != .Some(q.function.clone()) { continue }
+                if q.request != "" && x.fields.text("requestId") != .Some(q.request.clone()) { continue }
+                if want != "" && !lower(x.message).contains(want) { continue }
+                found.push(x.clone())
+            }
+            (k.lines.first, k.lines.next)
+        }
+        let list: Vec<Json> = []
+        for x in found { list.push(Json.object().with("seq", Json.int(x.seq.to_i64())).with("time", Json.str(iso_ms(x.time))).with("level", Json.str(LEVELS[x.rank])).with("message", Json.str(x.message)).with("fields", x.fields.clone())) }
+        Json.object().with("stream", Json.str(stream)).with("entries", .Arr(list)).with("oldest", seq_or_null(first < next, first)).with("newest", seq_or_null(first < next, next - 1))
+    }
+    fn runs(q: LogSearch) -> Json {
+        let found: Vec<Ended> = []
+        let (first, next) = kept.with { mut k =>
+            let (low, high) = window(q, k.runs.first, k.runs.next)
+            let i = high
+            while i > low && found.len() < q.limit {
+                i -= 1
+                let .Some(x) = k.runs.slots[i % MAX_RUNS] else { continue }
+                if q.function != "" && x.run.function != q.function { continue }
+                if q.request != "" && x.run.request != q.request { continue }
+                if q.outcome == "failed" { if x.outcome == "ok" { continue } } else if q.outcome != "" && x.outcome != q.outcome { continue }
+                found.push(x.clone())
+            }
+            (k.runs.first, k.runs.next)
+        }
+        let list: Vec<Json> = []
+        for x in found { list.push(Json.object().with("seq", Json.int(x.seq.to_i64())).with("time", Json.str(iso_ms(x.time))).with("function", Json.str(x.run.function)).with("type", Json.str(x.run.kind)).with("origin", Json.str(x.run.origin)).with("durationMs", Json.int(x.ms.to_i64())).with("outcome", Json.str(x.outcome)).with("requestId", Json.str(x.run.request))) }
+        Json.object().with("stream", Json.str(stream)).with("runs", .Arr(list)).with("oldest", seq_or_null(first < next, first)).with("newest", seq_or_null(first < next, next - 1))
+    }
+}
+
+/// Notes how each function run went. Loading a bundle and migrating documents aren't runs of functions.
+pub layer NotedGate: Gate needs { Gate, Journal } {
+    fn enter(run: Run) -> Option<Pass> {
+        let pass = Gate.enter(run)
+        if pass is .None { if run.deployment != "" { Journal.ran(run, 0, CallError.Denied.kind()) } }
+        pass
+    }
+    fn leave(run: Run, pass: Pass, elapsed_ns: u64, failure: str) {
+        Gate.leave(run, pass, elapsed_ns, failure)
+        if run.deployment != "" { Journal.ran(run, elapsed_ns / 1000000, if failure == "" { "ok" } else { failure }) }
+    }
+    fn settle() { Gate.settle() }
+}

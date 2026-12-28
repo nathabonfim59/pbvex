@@ -1,0 +1,845 @@
+/// Accounts: users, administrators, and their tokens.
+namespace pbvex
+
+pub const ADMINS: str = "_superusers"
+priv const ADMINS_ID: str = "pbc_3142635823"
+priv const USERS_ID: str = "_pb_users_auth_"
+
+/// A group of accounts with its own rules. Apps usually have one, `users`.
+pub struct Group {
+    pub id: str
+    pub name: str
+    /// Secrets, durations, sign-in methods, message templates and rules.
+    pub options: Json
+    /// What an account can hold besides its email: a list of `{name, type, required}`.
+    pub fields: Json
+}
+
+@derive(sql.Row)
+priv struct GroupRow { id: str, name: str, options: str, fields: str }
+
+@derive(sql.Row)
+pub struct Account {
+    pub id: str
+    pub email: str
+    pub verified: i64
+    pub visible: i64
+    pub password: str
+    pub token_key: str
+    /// The other fields, as a JSON object.
+    pub data: str
+    pub created: str
+    pub updated: str
+}
+
+priv const ACCOUNT_COLUMNS: str = "id, email, verified, visible, password, token_key, data, created, updated"
+
+/// An error of an account endpoint. `data` says which fields are wrong.
+/// `retry` is how many seconds to wait first, or 0.
+pub struct AuthError { pub status: u16, pub message: str, pub data: Json, pub retry: i64 = 0 }
+
+pub fn auth_fail<T>(status: u16, message: str) -> T fails { AuthError } { fail AuthError { status, message: message.clone(), data: Json.object() } }
+
+priv fn broken<T>() -> T fails { AuthError } { fail AuthError { status: 500, message: "Something went wrong while processing your request.", data: Json.object() } }
+
+pub fn field_error(field: str, code: str, message: str) -> AuthError {
+    AuthError { status: 400, message: "An error occurred while validating the submitted data.", data: Json.object().with(field, Json.object().with("code", Json.str(code)).with("message", Json.str(message))) }
+}
+
+/// Who a request comes from.
+pub struct Who {
+    pub admin: bool = false
+    /// `collection/account`, or empty for nobody.
+    pub key: str = ""
+    pub group: str = ""
+    pub id: str = ""
+    pub identity: Json = Json.Null
+    /// Tells whether the account's sessions have ended since: see `seal_of`.
+    pub seal: str = ""
+    /// When the token ends, in milliseconds.
+    pub until: i64 = 0
+}
+
+pub fn create_account_tables() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    create_table("CREATE TABLE IF NOT EXISTS pbvex_groups (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL UNIQUE, options TEXT NOT NULL, fields TEXT NOT NULL)")?
+    create_table("CREATE TABLE IF NOT EXISTS pbvex_accounts (grp TEXT NOT NULL, id TEXT NOT NULL, email TEXT NOT NULL, verified INTEGER NOT NULL, visible INTEGER NOT NULL, password TEXT NOT NULL, token_key TEXT NOT NULL, data TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL, PRIMARY KEY (grp, id))")?
+    write_sql("CREATE UNIQUE INDEX IF NOT EXISTS pbvex_accounts_email ON pbvex_accounts (grp, email) WHERE email <> ''", [])?
+    create_table("CREATE TABLE IF NOT EXISTS pbvex_logins (grp TEXT NOT NULL, account TEXT NOT NULL, provider TEXT NOT NULL, provider_id TEXT NOT NULL, PRIMARY KEY (grp, provider, provider_id))")?
+    create_table("CREATE TABLE IF NOT EXISTS pbvex_codes (id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, grp TEXT NOT NULL, account TEXT NOT NULL, secret TEXT NOT NULL, sent_to TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL)")?
+    write_sql("CREATE INDEX IF NOT EXISTS pbvex_codes_account ON pbvex_codes (kind, grp, account)", [])?
+    create_limit_table()?
+    if find_group(ADMINS)? is .None { save_group(Group { id: ADMINS_ID, name: ADMINS, options: default_options(86400)?.with("createRule", Json.Null), fields: .Arr([]) })? }
+    if find_group("users")? is .None {
+        let fields = Json.Arr([Json.object().with("name", Json.str("name")).with("type", Json.str("text")), Json.object().with("name", Json.str("avatar")).with("type", Json.str("text"))])
+        save_group(Group { id: USERS_ID, name: "users", options: default_options(432000)?, fields })?
+    }
+}
+
+priv fn default_options(auth_seconds: i64) -> Json needs { std.sys.Random } fails { std.os.Errno } {
+    let out = Json.object().with("authRule", Json.str("")).with("createRule", Json.str(""))
+        .with("passwordAuth", Json.object().with("enabled", .Bool(true)).with("identityFields", .Arr([Json.str("email")])))
+        .with("otp", Json.object().with("enabled", .Bool(false)).with("duration", Json.int(180)).with("length", Json.int(8)))
+        .with("mfa", Json.object().with("enabled", .Bool(false)).with("duration", Json.int(600)))
+        .with("oauth2", Json.object().with("enabled", .Bool(false)).with("providers", .Arr([])).with("mappedFields", Json.object().with("name", Json.str("name")).with("avatarURL", Json.str("avatar"))))
+    for (name, seconds) in [("authToken", auth_seconds), ("passwordResetToken", 1800), ("emailChangeToken", 1800), ("verificationToken", 86400)] {
+        out.set(name, Json.object().with("secret", Json.str(random_hex(25)?)).with("duration", Json.int(seconds)))
+    }
+    out
+}
+
+pub fn save_group(g: Group) needs { sql.Db } fails { sql.Error } {
+    write_sql("INSERT INTO pbvex_groups (id, name, options, fields) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (id) DO UPDATE SET name = excluded.name, options = excluded.options, fields = excluded.fields", [sql.text(g.id), sql.text(g.name), sql.text(g.options.encode()), sql.text(g.fields.encode())])?
+}
+
+/// The group with this name or id.
+pub fn find_group(name: str) -> Option<Group> needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<GroupRow>("SELECT id, name, options, fields FROM pbvex_groups WHERE name = ?1 OR id = ?1 ORDER BY name = ?1 DESC LIMIT 1", [sql.text(name)])? ?? return .None
+    .Some(Group { id: row.id.clone(), name: row.name.clone(), options: Json.parse(row.options) ?? Json.object(), fields: Json.parse(row.fields) ?? Json.Arr([]) })
+}
+
+pub fn Group.option(g: Group, part: str) -> Json { if g.options.get(part) is .Some(o) { o.to_owned() } else { Json.object() } }
+
+pub fn enabled(part: Json) -> bool { if part.get("enabled") is .Some(.Bool(b)) { b } else { false } }
+
+pub fn find_account(g: str, id: str) -> Option<Account> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Account>("SELECT $ACCOUNT_COLUMNS FROM pbvex_accounts WHERE grp = ?1 AND id = ?2", [sql.text(g), sql.text(id)])?
+}
+
+pub fn find_by_email(g: str, email: str) -> Option<Account> needs { sql.Db } fails { sql.Error } {
+    if email == "" { return .None }
+    sql.query_opt<Account>("SELECT $ACCOUNT_COLUMNS FROM pbvex_accounts WHERE grp = ?1 AND email = ?2", [sql.text(g), sql.text(email)])?
+}
+
+/// Adds an account. An id or an email that is taken fails with `UniqueViolation`.
+pub fn insert_account(g: str, a: Account) needs { sql.Db } fails { sql.Error } {
+    write_sql("INSERT INTO pbvex_accounts (grp, $ACCOUNT_COLUMNS) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        [sql.text(g), sql.text(a.id), sql.text(a.email), sql.int(a.verified), sql.int(a.visible), sql.text(a.password), sql.text(a.token_key), sql.text(a.data), sql.text(a.created), sql.text(a.updated)])?
+}
+
+/// Changes an account from `was` to `now`, writing only the columns that differ. It does nothing and returns false
+/// when the account is gone, its password, email or sessions changed since `was` was read, or its other fields did
+/// and would be lost. This is one statement, so it holds between servers that share a database.
+pub fn update_account(g: str, was: Account, now: Account) -> bool needs { sql.Db } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql.text(g), sql.text(was.id), sql.text(was.token_key), sql.text(now.updated)]
+    let set = "updated = ?4"
+    let only = ""
+    for (name, old, new) in [("email", was.email.clone(), now.email.clone()), ("password", was.password.clone(), now.password.clone()), ("token_key", was.token_key.clone(), now.token_key.clone()), ("data", was.data.clone(), now.data.clone())] {
+        if old == new { continue }
+        params.push(sql.text(new))
+        set.push(", $name = ?${params.len()}")
+        if name == "data" {
+            params.push(sql.text(old))
+            only = " AND data = ?${params.len()}"
+        }
+    }
+    for (name, old, new) in [("verified", was.verified, now.verified), ("visible", was.visible, now.visible)] {
+        if old == new { continue }
+        params.push(sql.int(new))
+        set.push(", $name = ?${params.len()}")
+    }
+    sql.exec("UPDATE pbvex_accounts SET $set WHERE grp = ?1 AND id = ?2 AND token_key = ?3$only", params)? > 0
+}
+
+/// Stands for the sessions that an account has now. It changes when they end, and doesn't give away the key itself.
+pub fn seal_of(a: Account) -> str { sha256_hex(std.bytes.of_str("sessions:${a.token_key}")) }
+
+/// Sets a new password, which ends every session of the account.
+pub fn Account.set_password(mut a: Account, password: str) needs { std.sys.Random } fails { std.os.Errno } {
+    a.password = hash_password(password)?
+    a.token_key = random_hex(25)?
+}
+
+priv fn is_hidden(field: Json) -> bool { field.get("hidden") is .Some(.Bool(true)) }
+
+/// The account as the API returns it. The email is there when the reader may see it, and fields that the group hides only for an administrator.
+pub fn Account.describe(a: Account, g: Group, reveal: bool, admin: bool = false) -> Json {
+    let all = Json.parse(a.data) ?? Json.object()
+    let out = Json.object()
+    let hidden: Vec<str> = []
+    if !admin { if g.fields is .Arr(fields) { for f in fields { if is_hidden(f) { hidden.push(f.text("name") ?? "") } } } }
+    if all is .Obj(members) { for m in members { if !hidden.contains(m.key) { out.set(m.key, m.value.clone()) } } }
+    out.set("id", Json.str(a.id))
+    out.set("collectionId", Json.str(g.id))
+    out.set("collectionName", Json.str(g.name))
+    if reveal || a.visible != 0 { out.set("email", Json.str(a.email)) }
+    out.set("emailVisibility", .Bool(a.visible != 0))
+    out.set("verified", .Bool(a.verified != 0))
+    out.set("created", Json.str(a.created))
+    out.set("updated", Json.str(a.updated))
+    out
+}
+
+/// What functions see of the caller. The names of the fields are those that apps have relied on.
+pub fn Account.identity(a: Account, g: Group) -> Json {
+    let issuer = "pocketbase:${g.id}"
+    let out = Json.object().with("subject", Json.str(a.id)).with("tokenIdentifier", Json.str("$issuer:${a.id}")).with("issuer", Json.str(issuer))
+    let data = Json.parse(a.data) ?? Json.object()
+    for (from, to) in [("name", "name"), ("firstName", "givenName"), ("given_name", "givenName"), ("lastName", "familyName"), ("family_name", "familyName"), ("username", "nickname"), ("username", "preferredUsername"), ("profileUrl", "profileUrl"), ("profile", "profileUrl"), ("pictureUrl", "pictureUrl"), ("avatar", "pictureUrl"), ("gender", "gender"), ("birthdate", "birthday"), ("timezone", "timezone"), ("zoneinfo", "timezone"), ("language", "language"), ("locale", "language"), ("phone", "phoneNumber"), ("phone_number", "phoneNumber"), ("address", "address")] {
+        let v = data.text(from) ?? ""
+        if v != "" { out.set(to, Json.str(v)) }
+    }
+    if a.email != "" { out.set("email", Json.str(a.email)) }
+    if a.verified != 0 { out.set("emailVerified", .Bool(true)) }
+    if data.get("phone_verified") is .Some(.Bool(true)) { out.set("phoneNumberVerified", .Bool(true)) }
+    if parse_stamp(a.updated) is .Some(_) { out.set("updatedAt", Json.str("${a.updated[0..10]}T${a.updated[11..19]}Z")) }
+    out
+}
+
+/// Whether the account that an identity's `tokenIdentifier` names still exists.
+pub fn account_known(token: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let parts = token.split(":")
+    if parts.len() != 3 || parts[0] != "pocketbase" || parts[1] == ADMINS_ID { return false }
+    !(find_account(parts[1], parts[2])? is .None)
+}
+
+// --- tokens ---
+
+priv fn hs256(secret: str, text: str) -> Vec<u8> { std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(text)).to_vec() }
+
+/// Signs a token for an account. `kind` names one of the group's secrets.
+pub fn sign_token(g: Group, a: Account, kind: str, extra: Vec<(str, str)>, seconds: i64, refreshable: bool) -> str needs { std.sys.Clock } {
+    let part = g.option("${kind}Token")
+    let life = if seconds > 0 { seconds } else { (part.num("duration") ?? 3600.0).to_i64() }
+    let claims = Json.object().with("collectionId", Json.str(g.id)).with("exp", Json.int(now_ms() / 1000 + life)).with("id", Json.str(a.id)).with("type", Json.str(kind))
+    if kind == "auth" { claims.set("refreshable", .Bool(refreshable)) }
+    for (k, v) in extra { claims.set(k, Json.str(v)) }
+    let body = "${b64url(std.bytes.of_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"))}.${b64url(std.bytes.of_str(claims.encode()))}"
+    "$body.${b64url(hs256("${a.token_key}${part.text("secret") ?? ""}", body))}"
+}
+
+/// Checks a token, and returns its account, group and claims. An imported token stays good.
+pub fn open_token(token: str, kind: str) -> Option<(Group, Account, Json)> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if token.len() > 8192 { return .None }
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let head = Json.parse_bytes(b64url_decode(parts[0]) ?? return .None) ?? return .None
+    if head.text("alg") != .Some("HS256") { return .None }
+    let claims = Json.parse_bytes(b64url_decode(parts[1]) ?? return .None) ?? return .None
+    if claims.text("type") != .Some(kind.clone()) || (claims.num("exp") ?? 0.0) <= (now_ms() / 1000).to_f64() { return .None }
+    let g = find_group(claims.text("collectionId") ?? return .None)? ?? return .None
+    let a = find_account(g.id, claims.text("id") ?? return .None)? ?? return .None
+    let secret = g.option("${kind}Token").text("secret") ?? ""
+    if secret.len() < 16 || a.token_key.len() < 16 { return .None }
+    let mac = b64url_decode(parts[2]) ?? return .None
+    if !std.crypto.ct_eq(mac, hs256("${a.token_key}$secret", "${parts[0]}.${parts[1]}")) { return .None }
+    .Some((g, a, claims))
+}
+
+/// Who an `Authorization` header belongs to. A bad token counts as none at all.
+pub fn authenticate(header: str) -> Who needs { sql.Db, std.sys.Clock } {
+    let token: str = if lower(header[0..std.num.min(header.floor_char_boundary(7), 7)].clone()) == "bearer " { header[7..header.len()].trim().clone() } else { header.trim().clone() }
+    if token == "" { return Who {} }
+    let found = open_token(token, "auth") ?? return Who {}
+    let (g, a, claims) = found ?? return Who {}
+    let admin = g.id == ADMINS_ID
+    Who { admin, key: "${g.id}/${a.id}", group: g.id.clone(), id: a.id.clone(), identity: if admin { Json.Null } else { a.identity(g) }, seal: seal_of(a), until: (claims.num("exp") ?? 0.0).to_i64() * 1000 }
+}
+
+/// Creates an administrator, or changes the password of one.
+pub fn save_admin(email: str, password: str, must_be_new: bool) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, Invalid } {
+    if parse_address(email) is .None || email.contains("<") { return bad("the email address is invalid")? }
+    if password.len() < 8 || password.len() > 71 { return bad("the password must have between 8 and 71 bytes")? }
+    let known = find_by_email(ADMINS_ID, email)?
+    if must_be_new && known is .Some(_) { return bad("there is already an administrator with this email")? }
+    let time = stamp(now_ms())
+    let fresh = Account { id: random_id()?, email: email.clone(), verified: 1, visible: 0, password: "", token_key: "", data: "{}", created: time.clone(), updated: time.clone() }
+    fresh.set_password(password)?
+    let .Some(was) = known else { return insert_account(ADMINS_ID, fresh)? }
+    // The server may be changing the account too, and this is what has to stay.
+    loop {
+        let now = was.clone()
+        now.password = fresh.password.clone()
+        now.token_key = fresh.token_key.clone()
+        now.updated = time.clone()
+        if update_account(ADMINS_ID, was, now)? { return }
+        was = find_account(ADMINS_ID, was.id)? ?? bad("the administrator was deleted meanwhile")?
+    }
+}
+
+pub fn delete_admin(email: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM pbvex_accounts WHERE grp = ?1 AND email = ?2", [sql.text(ADMINS_ID), sql.text(email)])? > 0
+}
+
+// --- endpoints ---
+
+/// A request to an account endpoint.
+pub struct AuthRequest {
+    pub group: str
+    pub action: str
+    /// The account that the path names, or empty.
+    pub id: str
+    pub method: str
+    pub body: Json
+    pub who: Who
+    pub token: str
+    /// Where the request comes from, for limits.
+    pub address: str = ""
+    /// Whether that address stands for many people, as that of an unknown proxy does.
+    pub crowd: bool = false
+}
+
+/// Sends messages after the request, so that how long it takes doesn't tell whether an account exists.
+pub shareable service Outbox { fn post(m: Mail) }
+
+pub layer NoOutbox: Outbox { fn post(_m: Mail) {} }
+
+/// Answers a request with a status and a body, which is `Null` when there is none.
+pub fn account_request(r: AuthRequest) -> (u16, Json) needs { sql.Db, Site, Outbox, Tries, http.Client, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let found = find_group(r.group) ?? broken()?
+    let g = found ?? auth_fail(404, "Missing or invalid auth collection context.")?
+    try {
+        match r.action {
+            "records" => account_records(g, r)?,
+            "auth-methods" => (200, auth_methods(g)?),
+            "auth-with-password" => with_password(g, r)?,
+            "request-otp" => request_code(g, r)?,
+            "auth-with-otp" => with_code(g, r)?,
+            "auth-with-oauth2" => with_provider(g, r)?,
+            "auth-refresh" => refresh(g, r)?,
+            "impersonate" => impersonate(g, r)?,
+            "request-verification" => { request_mail(g, r, "verification")?; (204, Json.Null) },
+            "request-password-reset" => { request_mail(g, r, "passwordReset")?; (204, Json.Null) },
+            "request-email-change" => { request_change(g, r)?; (204, Json.Null) },
+            "confirm-verification" => { confirm_verification(g, r)?; (204, Json.Null) },
+            "confirm-password-reset" => { confirm_reset(g, r)?; (204, Json.Null) },
+            "confirm-email-change" => { confirm_change(g, r)?; (204, Json.Null) },
+            _ => auth_fail(404, "The requested resource wasn't found.")?,
+        }
+    } catch {
+        AuthError { status, message, data, retry } => fail AuthError { status, message: message.clone(), data: data.clone(), retry },
+        _ => broken()?,
+    }
+}
+
+priv fn needed(body: Json, field: str, max: u64) -> str fails { AuthError } {
+    let v = body.text(field) ?? ""
+    if v == "" { fail field_error(field, "validation_required", "Cannot be blank.") }
+    if v.len() > max { fail field_error(field, "validation_length_out_of_range", "The length must be between 1 and $max.") }
+    v
+}
+
+priv fn needed_email(body: Json, field: str) -> str fails { AuthError } {
+    let v = needed(body, field, 255)?
+    if !email_ok(v) { fail field_error(field, "validation_is_email", "Must be a valid email address.") }
+    v
+}
+
+priv fn email_ok(v: str) -> bool { if v.contains("<") || v.contains(" ") { return false }; parse_address(v) is .Some(_) }
+
+/// A rule of a group. Only the rules that need no evaluation are known, and any other lets nobody but administrators through.
+priv fn rule_allows(g: Group, rule: str, a: Option<Account>) -> bool {
+    let text = g.options.text(rule) ?? return false
+    let plain = text.replace(" ", "")
+    if plain == "" { return true }
+    if plain == "verified=true" || plain == "verified=1" { if a is .Some(x) { return x.verified != 0 } }
+    false
+}
+
+/// Whether the accounts of a group may do this to themselves. Groups that weren't imported have no such rules, and their accounts may.
+priv fn own_allowed(g: Group, rule: str) -> bool {
+    let .Some(set) = g.options.get(rule) else { return true }
+    let .Str(text) = set else { return false }
+    known_own_rule(text)
+}
+
+/// Whether a rule says just that the account has to be the caller's. Any other can't be checked here.
+pub fn known_own_rule(text: str) -> bool {
+    let plain = text.replace(" ", "")
+    plain == "" || plain == "id=@request.auth.id" || plain == "@request.auth.id=id"
+}
+
+/// Answers a completed sign-in, unless a second method is needed.
+priv fn signed_in(g: Group, a: Account, r: AuthRequest, method: str, meta: Json) -> (u16, Json) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError, sql.Error, std.os.Errno } {
+    if !rule_allows(g, "authRule", .Some(a.clone())) { return auth_fail(403, "The request doesn't satisfy the collection requirements to authenticate.")? }
+    let mfa = g.option("mfa")
+    if enabled(mfa) {
+        let id = r.body.text("mfaId") ?? ""
+        if id == "" {
+            let fresh = random_id()?
+            write_sql("INSERT INTO pbvex_codes (id, kind, grp, account, secret, sent_to, created) VALUES (?1, 'mfa', ?2, ?3, ?4, ?5, ?6)", [sql.text(fresh), sql.text(g.id), sql.text(a.id), sql.text(method), sql.text(seal_of(a)), sql.int(now_ms())])?
+            return (401, Json.object().with("mfaId", Json.str(fresh)))
+        }
+        let session = take_code(id, "mfa", (mfa.num("duration") ?? 600.0).to_i64())? ?? auth_fail(400, "Invalid or expired MFA session.")?
+        if session.account != a.id || session.grp != g.id { return auth_fail(400, "Invalid MFA session.")? }
+        // The first step counts only as long as the account's sessions would.
+        if session.sent_to != seal_of(a) { return auth_fail(400, "Invalid or expired MFA session.")? }
+        if session.secret == method { return auth_fail(400, "A different authentication method is required.")? }
+        // Two requests can't both use the session.
+        if sql.exec("DELETE FROM pbvex_codes WHERE id = ?1", [sql.text(id)])? == 0 { return auth_fail(400, "Invalid or expired MFA session.")? }
+    }
+    let out = Json.object()
+    if !(meta is .Null) { out.set("meta", meta.clone()) }
+    (200, out.with("record", a.describe(g, true)).with("token", Json.str(sign_token(g, a, "auth", [], 0, true))))
+}
+
+@derive(sql.Row)
+priv struct Code { id: str, grp: str, account: str, secret: str, sent_to: str, tries: i64, created: i64 }
+
+priv fn take_code(id: str, kind: str, seconds: i64) -> Option<Code> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let c = sql.query_opt<Code>("SELECT id, grp, account, secret, sent_to, tries, created FROM pbvex_codes WHERE id = ?1 AND kind = ?2", [sql.text(id), sql.text(kind)])? ?? return .None
+    if c.created + seconds * 1000 < now_ms() { return .None }
+    .Some(c)
+}
+
+pub fn prune_codes() needs { sql.Db, std.sys.Clock } fails { sql.Error } { write_sql("DELETE FROM pbvex_codes WHERE created < ?1", [sql.int(now_ms() - 86400000)])? }
+
+priv const DUMMY_HASH: str = "$$2a$$10$$XajjQvNhvvRt5GSeFk1xFeyqRrsxkhBkUiQeg0dt.wU1qD4aFDcga"
+
+/// An account other than `not` that has this value in one of its own fields.
+priv fn find_by_field(g: str, field: str, value: str, not: str) -> Option<Account> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Account>("SELECT $ACCOUNT_COLUMNS FROM pbvex_accounts WHERE grp = ?1 AND ${json_text(on_postgres(), "data", [field.clone()])} = ?2 AND id <> ?3 LIMIT 1", [sql.text(g), sql.text(value), sql.text(not)])?
+}
+
+/// Has Postgres keep names that people sign in with unique, which holds for requests at the same time too. The others
+/// write one after the other, so there `write_named` looks again before it writes. Gives a
+/// note for each field where accounts share a name already, as they can after an import.
+pub fn hold_names() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let notes: Vec<str> = []
+    sql.tx_with(.Immediate) { mut t => provide { sql.InTx(t.id()) } {
+        alone_in_setup()?
+        for g in sql.query_as<GroupRow>("SELECT id, name, options, fields FROM pbvex_groups ORDER BY id", [])? {
+            let options = Json.parse(g.options) ?? Json.object()
+            let part: Json = if options.get("passwordAuth") is .Some(o) { o.to_owned() } else { Json.object() }
+            for f in strings(part, "identityFields") {
+                if f == "email" || !safe_wire_key(f) { continue }
+                let value = json_text(on_postgres(), "data", [f.clone()])
+                if sql.scalar<i64>("SELECT count(*) FROM (SELECT $value AS name FROM pbvex_accounts WHERE grp = ?1 AND $value <> '' GROUP BY $value HAVING count(*) > 1) AS twice", [sql.text(g.id)])? > 0 {
+                    notes.push("Several accounts of ${g.name} share a value of \"$f\", which they sign in with. Only one of them can sign in with it. Change the others, and restart the server.")
+                    continue
+                }
+                if on_postgres() { write_sql("CREATE UNIQUE INDEX IF NOT EXISTS pbvex_name_${sha256_hex(std.bytes.of_str("${g.id}:$f"))[0..24]} ON pbvex_accounts (($value)) WHERE grp = '${g.id.replace("'", "''")}' AND $value <> ''", [])? }
+            }
+        }
+    } }?
+    notes
+}
+
+/// Writes a new account, or a changed one if there is an account `was`, unless somebody else has a name that people sign
+/// in with. False when something else changed the account meanwhile.
+priv fn write_named(g: Group, was: Option<Account>, now: Account) -> bool needs { sql.Db } fails { AuthError, sql.Error } {
+    let (id, before): (str, Json) = if was is .Some(w) { (w.id.clone(), Json.parse(w.data) ?? Json.object()) } else { ("", Json.object()) }
+    let named = false
+    for f in strings(g.option("passwordAuth"), "identityFields") { if f != "email" { named = true } }
+    let done: Result<bool, sql.Error> = if named && !on_postgres() {
+        let r: Result<bool, sql.Error> = .Ok(false)
+        sql.tx_with(.Immediate) { mut t => provide { sql.InTx(t.id()) } {
+            check_names(g, id, before, Json.parse(now.data) ?? Json.object())?
+            r = try write_account(g, was, now)
+        } }?
+        r
+    } else { try write_account(g, was, now) }
+    match done { .Ok(b) => b, .Err(.UniqueViolation) => fail taken(g, id, before, now.data), .Err(e) => fail e }
+}
+
+priv fn write_account(g: Group, was: Option<Account>, now: Account) -> bool needs { sql.Db } fails { sql.Error } {
+    if was is .Some(w) { return update_account(g.id, w, now)? }
+    insert_account(g.id, now)?
+    true
+}
+
+/// Says which value somebody else has, after the database refused an account.
+priv fn taken(g: Group, id: str, was: Json, text: str) -> AuthError needs { sql.Db } {
+    let other = field_error("email", "validation_not_unique", "Value must be unique.")
+    check_names(g, id, was, Json.parse(text) ?? Json.object()) catch { AuthError { status, message, data, .. } => return AuthError { status, message: message.clone(), data: data.clone() }, _ => return other }
+    other
+}
+
+/// Refuses values that somebody else signs in with, or that account could no longer be reached. `was` is what the account has now.
+priv fn check_names(g: Group, id: str, was: Json, data: Json) needs { sql.Db } fails { AuthError, sql.Error } {
+    for f in strings(g.option("passwordAuth"), "identityFields") {
+        let value = data.text(f) ?? ""
+        if f == "email" || value == "" || was.text(f) == .Some(value.clone()) || !safe_wire_key(f) { continue }
+        let holder = find_by_email(g.id, value)?
+        let taken = if holder is .Some(h) { h.id != id } else { false }
+        if taken || find_by_field(g.id, f, value, id)? is .Some(_) { fail field_error(f, "validation_not_unique", "Value must be unique.") }
+    }
+}
+
+priv fn with_password(g: Group, r: AuthRequest) -> (u16, Json) needs { sql.Db, Tries, std.sys.Clock, std.sys.Random } fails { AuthError, sql.Error, std.os.Errno } {
+    let part = g.option("passwordAuth")
+    if !enabled(part) { return auth_fail(403, "The collection is not configured to allow password authentication.")? }
+    let identity = needed(r.body, "identity", 255)?
+    let password = needed(r.body, "password", 255)?
+    let only = r.body.text("identityField") ?? ""
+    let fields = strings(part, "identityFields")
+    if only != "" && !fields.contains(only) { fail field_error("identityField", "validation_in_invalid", "Must be a valid value.") }
+    let found: Option<Account> = .None
+    if fields.contains("email") && (only == "" || only == "email") { found = find_by_email(g.id, identity)? }
+    for f in fields {
+        if f == "email" || !(found is .None) || (only != "" && only != f) || !safe_wire_key(f) { continue }
+        found = find_by_field(g.id, f, identity, "")?
+    }
+    // An account counts as itself whichever of its fields names it.
+    let account: str = if found is .Some(a) { "${g.id}/${a.id}" } else { "${g.id}/?${lower(identity)}" }
+    if Tries.begin("password", account, r.address) is .Some(seconds) { fail too_many(seconds) }
+    // Checking some hash either way keeps the time from telling whether the account exists.
+    let hash: str = if found is .Some(a) { a.password.clone() } else { DUMMY_HASH.clone() }
+    let ok = password_ok(password, hash)
+    let .Some(a) = found else { return auth_fail(400, "Failed to authenticate.")? }
+    if !ok { return auth_fail(400, "Failed to authenticate.")? }
+    Tries.passed("password", account, r.address)
+    signed_in(g, a, r, "password", Json.Null)?
+}
+
+priv fn request_code(g: Group, r: AuthRequest) -> (u16, Json) needs { sql.Db, Tries, Site, Outbox, std.sys.Clock, std.sys.Random } fails { AuthError, sql.Error, std.os.Errno } {
+    let part = g.option("otp")
+    if !enabled(part) { return auth_fail(403, "The collection is not configured to allow OTP authentication.")? }
+    let email = needed_email(r.body, "email")?
+    count_mail(r)?
+    let id = random_id()?
+    let found = find_by_email(g.id, email)?
+    let .Some(a) = found else { return (200, Json.object().with("otpId", Json.str(id))) }
+    let life = (part.num("duration") ?? 180.0).to_i64()
+    let recent = sql.query_as<Code>("SELECT id, grp, account, secret, sent_to, tries, created FROM pbvex_codes WHERE kind = 'otp' AND grp = ?1 AND account = ?2 AND created > ?3 ORDER BY created DESC", [sql.text(g.id), sql.text(a.id), sql.int(now_ms() - life * 1000)])?
+    // Looks like any other answer, so that nobody learns whether the account exists.
+    if recent.len() > 9 || mail_held(r, a.email) { return (200, Json.object().with("otpId", Json.str(id))) }
+    let digits = ""
+    let count = (part.num("length") ?? 8.0).to_u64()
+    while digits.len() < count { for b in std.sys.Random.bytes(16)? { if b < 250 && digits.len() < count { digits.push("${b % 10}") } } }
+    write_sql("INSERT INTO pbvex_codes (id, kind, grp, account, secret, sent_to, created) VALUES (?1, 'otp', ?2, ?3, ?4, ?5, ?6)", [sql.text(id), sql.text(g.id), sql.text(a.id), sql.text(code_hash(id, digits, a)), sql.text(email), sql.int(now_ms())])?
+    post_template(g, a.email, "otp", [("OTP", digits)])
+    (200, Json.object().with("otpId", Json.str(id)))
+}
+
+/// What is stored of a one-time code. It stops being right when the account's sessions end, for example with a new password or address.
+priv fn code_hash(id: str, digits: str, a: Account) -> str { sha256_hex(std.bytes.of_str("$id:$digits:${seal_of(a)}")) }
+
+priv fn with_code(g: Group, r: AuthRequest) -> (u16, Json) needs { sql.Db, Tries, std.sys.Clock, std.sys.Random } fails { AuthError, sql.Error, std.os.Errno } {
+    let part = g.option("otp")
+    if !enabled(part) { return auth_fail(403, "The collection is not configured to allow OTP authentication.")? }
+    let id = needed(r.body, "otpId", 255)?
+    let password = needed(r.body, "password", 71)?
+    let c = take_code(id, "otp", (part.num("duration") ?? 180.0).to_i64())? ?? auth_fail(400, "Invalid or expired OTP")?
+    if c.grp != g.id { return auth_fail(400, "Invalid or expired OTP")? }
+    // Counted across all codes of the account, so asking for new ones doesn't give more guesses.
+    let account = "${g.id}/${c.account}"
+    if Tries.begin("code", account, r.address) is .Some(seconds) { fail too_many(seconds) }
+    // Wrong answers to one code don't use up the others, or anyone could keep the owner out.
+    if c.tries >= 5 { return auth_fail(429, "Too many attempts, please try again later with a new OTP.")? }
+    write_sql("UPDATE pbvex_codes SET tries = tries + 1 WHERE id = ?1", [sql.text(id)])?
+    let a = find_account(g.id, c.account)? ?? auth_fail(400, "Invalid or expired OTP")?
+    if !std.crypto.ct_eq(std.bytes.of_str(c.secret), std.bytes.of_str(code_hash(id, password, a))) { return auth_fail(400, "Invalid or expired OTP")? }
+    if sql.exec("DELETE FROM pbvex_codes WHERE id = ?1", [sql.text(id)])? == 0 { return auth_fail(400, "Invalid or expired OTP")? }
+    Tries.passed("code", account, r.address)
+    if a.verified == 0 && c.sent_to != "" && a.email == c.sent_to {
+        let was = a.clone()
+        a.verified = 1
+        // Whoever set the password hadn't shown that the address is theirs.
+        if !enabled(g.option("mfa")) { a.set_password(random_hex(24)?)? }
+        a.updated = stamp(now_ms())
+        if !update_account(g.id, was, a)? { return auth_fail(400, "Invalid or expired OTP")? }
+        if a.password != was.password { drop_logins(g, a)? }
+    }
+    signed_in(g, a, r, "otp", Json.Null)?
+}
+
+priv fn refresh(g: Group, r: AuthRequest) -> (u16, Json) needs { sql.Db, std.sys.Clock } fails { AuthError, sql.Error } {
+    if r.who.id == "" { return auth_fail(401, "The request requires valid record authorization token.")? }
+    if r.who.group != g.id { return auth_fail(403, "The authorized record is not allowed to perform this action.")? }
+    let (_, a, claims) = open_token(r.token, "auth")? ?? auth_fail(401, "The request requires valid record authorization token.")?
+    if !rule_allows(g, "authRule", .Some(a.clone())) { return auth_fail(403, "The request doesn't satisfy the collection requirements to authenticate.")? }
+    let token: str = if claims.get("refreshable") is .Some(.Bool(true)) { sign_token(g, a, "auth", [], 0, true) } else { r.token.clone() }
+    (200, Json.object().with("record", a.describe(g, true)).with("token", Json.str(token)))
+}
+
+priv fn impersonate(g: Group, r: AuthRequest) -> (u16, Json) needs { sql.Db, std.sys.Clock } fails { AuthError, sql.Error } {
+    if !r.who.admin { return auth_fail(403, "You are not allowed to perform this request.")? }
+    let a = find_account(g.id, r.id)? ?? auth_fail(404, "The requested resource wasn't found.")?
+    let seconds = r.body.num("duration") ?? 0.0
+    if !(seconds >= 0.0 && seconds < 3200000000.0) { fail field_error("duration", "validation_min_greater_equal_than_required", "Must be no less than 0.") }
+    (200, Json.object().with("record", a.describe(g, true, true)).with("token", Json.str(sign_token(g, a, "auth", [], seconds.to_i64(), false))))
+}
+
+// --- messages ---
+
+priv fn default_template(kind: str) -> (str, str) {
+    match kind {
+        "otp" => ("OTP for {APP_NAME}", "<p>Hello,</p><p>Your one-time password is: <strong>{OTP}</strong></p><p>If you didn't ask for it, you can ignore this email.</p>"),
+        "verification" => ("Verify your {APP_NAME} email", "<p>Hello,</p><p>Click below to verify your email address.</p><p><a href=\"{APP_URL}/_/#/auth/confirm-verification/{TOKEN}\">Verify</a></p><p>If you didn't create this account, you can ignore this email.</p>"),
+        "passwordReset" => ("Reset your {APP_NAME} password", "<p>Hello,</p><p>Click below to reset your password.</p><p><a href=\"{APP_URL}/_/#/auth/confirm-password-reset/{TOKEN}\">Reset password</a></p><p>If you didn't ask for this, you can ignore this email.</p>"),
+        _ => ("Confirm your {APP_NAME} new email address", "<p>Hello,</p><p>Click below to confirm your new email address.</p><p><a href=\"{APP_URL}/_/#/auth/confirm-email-change/{TOKEN}\">Confirm new email</a></p><p>If you didn't ask for this, you can ignore this email.</p>"),
+    }
+}
+
+priv fn post_template(g: Group, to: str, kind: str, values: Vec<(str, str)>) needs { Site, Outbox } {
+    let (subject, html) = default_template(kind)
+    let own: Json = match kind {
+        "otp" => if g.option("otp").get("emailTemplate") is .Some(t) { t.to_owned() } else { Json.object() },
+        "verification" => g.option("verificationTemplate"),
+        "passwordReset" => g.option("resetPasswordTemplate"),
+        _ => g.option("confirmEmailChangeTemplate"),
+    }
+    if own.text("subject") is .Some(s) { if s != "" { subject = s } }
+    if own.text("body") is .Some(b) { if b != "" { html = b } }
+    let s = Site.settings()
+    let url: str = if s.app_url == "" { "http://localhost:8090" } else { trim_slash(s.app_url) }
+    let all: Vec<(str, str)> = [("APP_NAME", s.app_name.clone()), ("APP_URL", url)]
+    for (k, v) in values { all.push((k.clone(), v.clone())) }
+    let text = ""
+    for (k, v) in all {
+        subject = subject.replace("{$k}", v)
+        html = html.replace("{$k}", v)
+        if k == "OTP" || k == "TOKEN" { text = "$k: $v" }
+    }
+    Outbox.post(Mail { from: Address { name: s.sender_name.clone(), address: s.sender_address.clone() }, to: [Address { name: "", address: to.clone() }], cc: [], bcc: [], subject: subject.replace("\n", " ").replace("\r", " "), text, html })
+}
+
+/// How many messages can be asked for in ten minutes: by one address, by an address that stands for many people, to
+/// one address, and to confirm new addresses of one account.
+priv const MAILS_FROM_ONE: u64 = 20
+priv const MAILS_FROM_CROWD: u64 = 200
+priv const MAILS_TO_ONE: u64 = 10
+priv const MAILS_OF_ACCOUNT: u64 = 5
+
+/// Counts a request for a message before anything is looked up, so that the answer is the same whether an account exists.
+priv fn count_mail(r: AuthRequest) needs { Tries } fails { AuthError } {
+    if r.who.admin { return }
+    if Tries.take("mail from", r.address, if r.crowd { MAILS_FROM_CROWD } else { MAILS_FROM_ONE }) is .Some(seconds) { fail too_many_mails(seconds) }
+}
+
+/// Whether an address got too many messages lately. Nobody is told, because this shows that they were sent.
+priv fn mail_held(r: AuthRequest, to: str) -> bool needs { Tries } { !r.who.admin && !(Tries.take("mail to", lower(to), MAILS_TO_ONE) is .None) }
+
+/// Whether a message of this kind went to the account in the last two minutes. If not, it counts as sent now.
+priv fn sent_lately(g: str, account: str, kind: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = "$kind:$g:$account"
+    let now = now_ms()
+    sql.exec("INSERT INTO pbvex_codes (id, kind, grp, account, secret, sent_to, created) VALUES (?1, 'mail', ?2, ?3, '', '', ?4) ON CONFLICT (id) DO UPDATE SET created = excluded.created WHERE pbvex_codes.created < ?5", [sql.text(id), sql.text(g), sql.text(account), sql.int(now), sql.int(now - 120000)])? == 0
+}
+
+priv fn request_mail(g: Group, r: AuthRequest, kind: str) needs { sql.Db, Tries, Site, Outbox, std.sys.Clock } fails { AuthError, sql.Error } {
+    if kind == "verification" && g.id == ADMINS_ID { fail AuthError { status: 400, message: "All superusers are verified by default.", data: Json.object() } }
+    if kind == "passwordReset" && !enabled(g.option("passwordAuth")) { fail AuthError { status: 400, message: "The collection is not configured to allow password authentication.", data: Json.object() } }
+    let email = needed_email(r.body, "email")?
+    count_mail(r)?
+    let found = find_by_email(g.id, email)?
+    let .Some(a) = found else { return }
+    if kind == "verification" && a.verified != 0 { return }
+    if sent_lately(g.id, a.id, kind)? || mail_held(r, a.email) { return }
+    post_template(g, a.email, kind, [("TOKEN", sign_token(g, a, kind, [("email", a.email.clone())], 0, false))])
+}
+
+priv fn token_account(g: Group, r: AuthRequest, kind: str) -> (Account, Json) needs { sql.Db, std.sys.Clock } fails { AuthError, sql.Error } {
+    let token = needed(r.body, "token", 8192)?
+    let (owner, a, claims) = open_token(token, kind)? ?? fail field_error("token", "validation_invalid_token", "Invalid or expired token.")
+    if owner.id != g.id { fail field_error("token", "validation_token_collection_mismatch", "The provided token is for different auth collection.") }
+    (a, claims)
+}
+
+/// The account changed while its token was being used, so that the token is no longer good.
+priv fn token_used() -> AuthError { field_error("token", "validation_invalid_token", "Invalid or expired token.") }
+
+/// Confirms the address of an account. The link alone doesn't show that whoever opens it made the account: somebody else
+/// may have signed up with their address. A page that sends the password too makes sure of that.
+priv fn confirm_verification(g: Group, r: AuthRequest) needs { sql.Db, Tries, std.sys.Clock } fails { AuthError, sql.Error } {
+    let (a, claims) = token_account(g, r, "verification")?
+    if claims.text("email") != .Some(a.email.clone()) { fail field_error("token", "validation_invalid_token_claims", "Invalid or expired token.") }
+    if !(r.body.get("password") is .None) && !own_password(g, a, r, needed(r.body, "password", 100)?)? { fail field_error("password", "validation_invalid_password", "Missing or invalid auth record password.") }
+    if a.verified != 0 { return }
+    let was = a.clone()
+    a.verified = 1
+    a.updated = stamp(now_ms())
+    if !update_account(g.id, was, a)? { fail token_used() }
+}
+
+priv fn new_password(body: Json, field: str, confirm: str) -> str fails { AuthError } {
+    let password = needed(body, field, 71)?
+    if password.len() < 8 { fail field_error(field, "validation_min_text_constraint", "Must be at least 8 character(s).") }
+    if (body.text(confirm) ?? "") != password { fail field_error(confirm, "validation_values_mismatch", "Values don't match.") }
+    password
+}
+
+/// Forgets the other sites linked to an account whose owner just showed with a message to its address that it is theirs.
+/// Whoever linked them may have made the account to wait for its owner, or had its password for a while. Nobody is kept
+/// out: sites that say they checked this very address open the account again, and the others can be linked again.
+priv fn drop_logins(g: Group, a: Account) needs { sql.Db } fails { sql.Error } {
+    write_sql("DELETE FROM pbvex_logins WHERE grp = ?1 AND account = ?2", [sql.text(g.id), sql.text(a.id)])?
+}
+
+priv fn confirm_reset(g: Group, r: AuthRequest) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError, sql.Error, std.os.Errno } {
+    let (a, claims) = token_account(g, r, "passwordReset")?
+    let was = a.clone()
+    a.set_password(new_password(r.body, "password", "passwordConfirm")?)?
+    if claims.text("email") == .Some(a.email.clone()) { a.verified = 1 }
+    a.updated = stamp(now_ms())
+    if !update_account(g.id, was, a)? { fail token_used() }
+    drop_logins(g, a)?
+}
+
+priv fn request_change(g: Group, r: AuthRequest) needs { sql.Db, Tries, Site, Outbox, std.sys.Clock } fails { AuthError, sql.Error } {
+    if r.who.id == "" { fail AuthError { status: 401, message: "The request requires valid record authorization token.", data: Json.object() } }
+    if r.who.group != g.id { fail AuthError { status: 403, message: "The authorized record is not allowed to perform this action.", data: Json.object() } }
+    let email = needed_email(r.body, "newEmail")?
+    let a = find_account(g.id, r.who.id)? ?? session_over()?
+    if seal_of(a) != r.who.seal { return session_over()? }
+    if email == a.email { fail field_error("newEmail", "validation_not_in_invalid", "Must not be in list.") }
+    count_mail(r)?
+    if !r.who.admin { if Tries.take("mail of", "${g.id}/${a.id}", MAILS_OF_ACCOUNT) is .Some(seconds) { fail too_many_mails(seconds) } }
+    if find_by_email(g.id, email)? is .Some(_) { fail field_error("newEmail", "validation_record_email_invalid", "User email already exists or it is invalid.") }
+    if mail_held(r, email) { return }
+    post_template(g, email, "emailChange", [("TOKEN", sign_token(g, a, "emailChange", [("email", a.email.clone()), ("newEmail", email.clone())], 0, false))])
+}
+
+/// The session ended after the request came in.
+priv fn session_over<T>() -> T fails { AuthError } { auth_fail(401, "The request requires valid record authorization token.")? }
+
+/// Whether somebody who holds a token of the account knows its password too. Wrong answers count like those of signing in.
+priv fn own_password(g: Group, a: Account, r: AuthRequest, given: str) -> bool needs { Tries, std.sys.Clock } fails { AuthError } {
+    let account = "${g.id}/${a.id}/own"
+    if Tries.begin("password", account, r.address) is .Some(seconds) { fail too_many(seconds) }
+    if !password_ok(given, a.password) { return false }
+    Tries.passed("password", account, r.address)
+    true
+}
+
+priv fn confirm_change(g: Group, r: AuthRequest) needs { sql.Db, Tries, std.sys.Clock, std.sys.Random } fails { AuthError, sql.Error, std.os.Errno } {
+    let (a, claims) = token_account(g, r, "emailChange")?
+    let email = claims.text("newEmail") ?? ""
+    if !own_password(g, a, r, needed(r.body, "password", 100)?)? { fail field_error("password", "validation_invalid_password", "Missing or invalid auth record password.") }
+    if !email_ok(email) || !(find_by_email(g.id, email)? is .None) { fail field_error("token", "validation_existing_token_email", "The new email address is already registered: $email") }
+    let was = a.clone()
+    a.email = email.clone()
+    a.verified = 1
+    a.token_key = random_hex(25)?
+    a.updated = stamp(now_ms())
+    if !(update_account(g.id, was, a) catch { sql.Error.UniqueViolation => fail field_error("token", "validation_existing_token_email", "The new email address is already registered: $email"), _ => ? }) { fail token_used() }
+}
+
+// --- records ---
+
+/// Copies the fields that the group knows from a request, checking their types. Hidden ones are only for administrators, and stay as they are otherwise.
+priv fn merge_fields(g: Group, mut data: Json, body: Json, admin: bool) fails { AuthError } {
+    let .Arr(fields) = g.fields else { return }
+    for f in fields {
+        let name = f.text("name") ?? ""
+        let given: Option<Json> = .None
+        if !is_hidden(f) || admin { if body.get(name) is .Some(v) { given = .Some(v.to_owned()) } }
+        if given is .Some(v) {
+            let ok = match f.text("type") ?? "text" {
+                "bool" => v is .Bool(_), "number" => v is .Num(_), "json" | "select" | "relation" | "file" => true, _ => v is .Str(_) || v is .Null,
+            }
+            if !ok || v.encode().len() > 65536 { fail field_error(name, "validation_invalid_value", "Invalid value.") }
+            data.set(name, if v is .Null { Json.str("") } else { v.clone() })
+        } else if data.get(name) is .None { if (f.text("type") ?? "text") == "text" { data.set(name, Json.str("")) } }
+        let empty = match data.get(name) { .None => true, .Some(.Str(s)) => s == "", _ => false }
+        if empty && f.get("required") is .Some(.Bool(true)) { fail field_error(name, "validation_required", "Cannot be blank.") }
+    }
+}
+
+priv fn account_records(g: Group, r: AuthRequest) -> (u16, Json) needs { sql.Db, Tries, std.sys.Clock, std.sys.Random } fails { AuthError, sql.Error, std.os.Errno } {
+    let own = r.who.group == g.id && r.who.id == r.id && r.id != ""
+    if r.id == "" && r.method == "POST" {
+        if !r.who.admin && !sign_up_open(g) { return auth_fail(403, "Only superusers can perform this action.")? }
+        let made = create_account(g, r.body, r.who.admin) catch {
+            AuthError { status, message, data, .. } => fail AuthError { status, message: if status == 400 { "Failed to create record." } else { message.clone() }, data: data.clone() },
+            _ => ?
+        }
+        return (200, made.describe(g, r.who.admin, r.who.admin))
+    }
+    if r.id == "" {
+        if r.method != "GET" { return auth_fail(405, "Method not allowed.")? }
+        if !r.who.admin { return auth_fail(403, "Only superusers can perform this action.")? }
+        let list: Vec<Json> = []
+        for a in sql.query_as<Account>("SELECT $ACCOUNT_COLUMNS FROM pbvex_accounts WHERE grp = ?1 ORDER BY created DESC, id LIMIT 1000", [sql.text(g.id)])? { list.push(a.describe(g, true, true)) }
+        let total = sql.scalar<i64>("SELECT count(*) FROM pbvex_accounts WHERE grp = ?1", [sql.text(g.id)])?
+        return (200, Json.object().with("items", .Arr(list)).with("page", Json.int(1)).with("perPage", Json.int(1000)).with("totalItems", Json.int(total)).with("totalPages", Json.int((total + 999) / 1000)))
+    }
+    if !own && !r.who.admin { return auth_fail(404, "The requested resource wasn't found.")? }
+    let a = find_account(g.id, r.id)? ?? auth_fail(404, "The requested resource wasn't found.")?
+    if !r.who.admin && seal_of(a) != r.who.seal { return session_over()? }
+    if !r.who.admin && ((r.method == "PATCH" && !own_allowed(g, "updateRule")) || (r.method == "DELETE" && !own_allowed(g, "deleteRule"))) { return auth_fail(403, "Only superusers can perform this action.")? }
+    match r.method {
+        "GET" => {},
+        "DELETE" => {
+            delete_account(g, a, r)?
+            return (204, Json.Null)
+        },
+        "PATCH" => { a = change_account(g, a, r)? },
+        _ => { return auth_fail(405, "Method not allowed.")? },
+    }
+    (200, a.describe(g, true, r.who.admin))
+}
+
+priv fn delete_account(g: Group, a: Account, r: AuthRequest) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError, sql.Error } {
+    let seen: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let tries: u64 = 0
+    loop {
+        return try { delete_once(g, a, r, seen)? } catch { e => { if try_again(seen, mut tries) { continue }; fail e } }
+    }
+}
+
+/// An account deletes itself only while its session is good. Administrators always can, up to the last of them.
+priv fn delete_once(g: Group, a: Account, r: AuthRequest, seen: std.sync.Atomic<bool>) needs { sql.Db } fails { AuthError, sql.Error } {
+    provide { NoteConflicts(seen) } { sql.tx_with(write_mode()) { mut t => provide { sql.InTx(t.id()) } {
+        let now = find_account(g.id, a.id)? ?? auth_fail(404, "The requested resource wasn't found.")?
+        if !r.who.admin && now.token_key != a.token_key { return session_over()? }
+        if g.id == ADMINS_ID && sql.scalar<i64>("SELECT count(*) FROM pbvex_accounts WHERE grp = ?1", [sql.text(g.id)])? == 1 { return auth_fail(400, "You can't delete the only existing superuser.")? }
+        for (table, column) in [("pbvex_accounts", "id"), ("pbvex_logins", "account"), ("pbvex_codes", "account")] { write_sql("DELETE FROM $table WHERE grp = ?1 AND $column = ?2", [sql.text(g.id), sql.text(a.id)])? }
+    } }? }
+}
+
+/// Makes the changes that a request asks for. When something else changes the account meanwhile, they are made again to
+/// what is there then. An administrator's always go through, and those of the account itself only as long as its session is good.
+priv fn change_account(g: Group, was: Account, r: AuthRequest) -> Account needs { sql.Db, Tries, std.sys.Clock, std.sys.Random } fails { AuthError, sql.Error, std.os.Errno } {
+    let password: Option<Account> = .None
+    if r.body.text("password") is .Some(_) {
+        let text = new_password(r.body, "password", "passwordConfirm")?
+        if !r.who.admin && !own_password(g, was, r, r.body.text("oldPassword") ?? "")? { fail field_error("oldPassword", "validation_invalid_old_password", "Missing or invalid old password.") }
+        let holder = was.clone()
+        holder.set_password(text)?
+        password = .Some(holder)
+    }
+    let seen = was.clone()
+    loop {
+        let now = seen.clone()
+        let data = Json.parse(now.data) ?? Json.object()
+        merge_fields(g, mut data, r.body, r.who.admin)?
+        check_names(g, seen.id, Json.parse(seen.data) ?? Json.object(), data)?
+        now.data = data.encode()
+        if r.body.get("emailVisibility") is .Some(.Bool(b)) { now.visible = if b { 1 } else { 0 } }
+        if r.who.admin {
+            if r.body.text("email") is .Some(e) { if !email_ok(e) { fail field_error("email", "validation_is_email", "Must be a valid email address.") }; now.email = e }
+            if r.body.get("verified") is .Some(.Bool(b)) { now.verified = if b { 1 } else { 0 } }
+        }
+        if password is .Some(p) {
+            now.password = p.password.clone()
+            now.token_key = p.token_key.clone()
+        } else if now.email != seen.email {
+            // Messages that went to the old address are worth nothing now.
+            now.token_key = random_hex(25)?
+        }
+        now.updated = stamp(now_ms())
+        if write_named(g, .Some(seen.clone()), now)? { return now }
+        seen = find_account(g.id, was.id)? ?? auth_fail(404, "The requested resource wasn't found.")?
+        if !r.who.admin && seen.token_key != was.token_key { return session_over()? }
+    }
+}
+
+pub fn create_account(g: Group, body: Json, admin: bool) -> Account needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError, sql.Error, std.os.Errno } {
+    if (body.text("password") ?? "") == "" && (body.text("passwordConfirm") ?? "") == "" {
+        let e = field_error("password", "validation_required", "Cannot be blank.")
+        if e.data.get("password") is .Some(why) { e.data.set("passwordConfirm", why.to_owned()) }
+        fail e
+    }
+    let password = new_password(body, "password", "passwordConfirm")?
+    let email: str = if (body.text("email") ?? "") == "" && !strings(g.option("passwordAuth"), "identityFields").contains("email") { "" } else { needed_email(body, "email")? }
+    let data = Json.object()
+    merge_fields(g, mut data, body, admin)?
+    check_names(g, "", Json.object(), data)?
+    let id = random_id()?
+    let given = body.text("id") ?? ""
+    if given != "" {
+        // Apps keep ids with what belongs to an account, so nobody may take that of one that is gone.
+        let ok = admin && given.len() == 15
+        for i in 0..given.len() { let c = given.byte(i); if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { ok = false } }
+        if !ok || find_account(g.id, given)? is .Some(_) { fail field_error("id", "validation_invalid_primary_key", "The record primary key is invalid or already exists.") }
+        id = given
+    }
+    let now = stamp(now_ms())
+    let verified = admin && (body.get("verified") is .Some(.Bool(true)))
+    let visible = body.get("emailVisibility") is .Some(.Bool(true))
+    let a = Account { id, email, verified: if verified { 1 } else { 0 }, visible: if visible { 1 } else { 0 }, password: "", token_key: "", data: data.encode(), created: now.clone(), updated: now }
+    a.set_password(password)?
+    let _ = write_named(g, .None, a)?
+    a
+}

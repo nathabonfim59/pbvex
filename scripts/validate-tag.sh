@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Validate that a release tag is a strict SemVer 2.0.0 tag, matches the
-# checked-out commit, and is the exact version GoReleaser will publish.
-# Use in CI before goreleaser release, or pass a tag name as the first argument.
+# checked-out commit. Use in CI before publishing, or pass a tag name as the
+# first argument. validate-npm-release.mjs compares it with the versions.
 
 # Validate SemVer 2.0.0 grammar in Python because bash ERE cannot accurately
 # distinguish numeric and alphanumeric prerelease identifiers.

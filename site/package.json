@@ -1,0 +1,29 @@
+{
+  "name": "@pbvex/site",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "check": "svelte-kit sync && svelte-check",
+    "test": "vite build && node test/pages.mjs",
+    "test:docs": "node test/docs.mjs"
+  },
+  "devDependencies": {
+    "@sveltejs/adapter-static": "4.0.1",
+    "@sveltejs/kit": "3.5.3",
+    "@sveltejs/vite-plugin-svelte": "7.3.3",
+    "axe-core": "4.14.1",
+    "marked": "18.4.2",
+    "svelte": "5.62.0",
+    "svelte-check": "4.8.1",
+    "typescript": "6.0.3",
+    "vite": "8.4.4"
+  },
+  "imports": {
+    "#lib/*": "./src/lib/*"
+  },
+  "packageManager": "pnpm@11.27.1"
+}

@@ -1,6 +1,9 @@
+import { readFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+const { packageManager } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const fileDependency = (archive) => `file:${archive}`;
 
 export function createConsumerManifest({ protocol, server, pbvex, client, react, svelte }) {
@@ -8,7 +11,7 @@ export function createConsumerManifest({ protocol, server, pbvex, client, react,
     name: 'pbvex-packed-consumer',
     private: true,
     type: 'module',
-    packageManager: 'pnpm@8.15.0',
+    packageManager,
     scripts: {
       typecheck: 'tsc --noEmit',
       smoke: 'node smoke.mjs',
@@ -27,11 +30,16 @@ export function createConsumerManifest({ protocol, server, pbvex, client, react,
       svelte: '^5.0.0',
       typescript: '^5.0.0',
     },
-    pnpm: {
-      overrides: {
-        '@pbvex/protocol': fileDependency(protocol),
-        '@pbvex/server': fileDependency(server),
-      },
+  };
+}
+
+// The packages depend on each other by version, and these versions are not on npm yet.
+export function createConsumerWorkspace({ protocol, server }) {
+  return {
+    allowBuilds: { esbuild: false },
+    overrides: {
+      '@pbvex/protocol': fileDependency(protocol),
+      '@pbvex/server': fileDependency(server),
     },
   };
 }
@@ -43,6 +51,8 @@ async function main() {
   }
   const manifest = createConsumerManifest({ protocol, server, pbvex, client, react, svelte });
   await writeFile(output, `${JSON.stringify(manifest, null, 2)}\n`);
+  // JSON is YAML too.
+  await writeFile(path.join(path.dirname(output), 'pnpm-workspace.yaml'), `${JSON.stringify(createConsumerWorkspace({ protocol, server }), null, 2)}\n`);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {

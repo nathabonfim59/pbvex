@@ -1,0 +1,63 @@
+namespace pbvex
+
+priv fn sum_in(id: u64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let rows = match sql.Db.run(.In(id), .Query, "SELECT n FROM t", [], 0)? { .Rows { rows } => rows, _ => fail sql.Error.Internal }
+    match rows.items[0].vals[0] { .Int(n) => n, _ => fail sql.Error.Decode }
+}
+
+priv fn put(n: i64) needs { sql.Db } fails { sql.Error } {
+    let id = sql.Db.begin(.Immediate)?
+    let _ = sql.Db.run(.In(id), .Exec, "UPDATE t SET n = ?", [sql.Val.Int(n)], 0)?
+    sql.Db.commit(id)?
+}
+
+test "queries on a single connection share a moment and let mutations in" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("pbvex-single")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/t.db"
+        provide { sql.sqlite.Open(path, readers: 0, busy_ms: 5000, trusted: true) } { provide { SqliteReaders(path, true, 5000) } {
+            sql.Db.exec_script("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1)")?
+            let first = sql.Db.begin(.ReadOnly)?
+            let second = sql.Db.begin(.ReadOnly)?
+            assert(first == second)
+            assert(sum_in(first)? == 1)
+            let written: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            scope {
+                let change = fork { try put_and_say(2, written) }
+                pause_ms(60)
+                // Later queries stand behind the mutation, although the first ones are still reading.
+                let later = fork { try later_sum() }
+                pause_ms(60)
+                let early = written.load(.Acquire)
+                let left = try sql.Db.rollback(first)
+                let still = try sum_in(second)
+                let soon = written.load(.Acquire)
+                let ended = try sql.Db.rollback(second)
+                let changed = std.tasks.Task.join_ok(move change)
+                let seen = std.tasks.Task.join_ok(move later)
+                assert(!early && !soon)
+                left?
+                ended?
+                assert(still? == 1)
+                changed?
+                assert(seen? == 2)
+            }
+            // A mutation's transaction isn't taken for a shared one.
+            put(3)?
+            assert(later_sum()? == 3)
+        } }
+    }
+}
+
+priv fn put_and_say(n: i64, written: std.sync.Atomic<bool>) needs { sql.Db } fails { sql.Error } {
+    put(n)?
+    written.store(true, .Release)
+}
+
+priv fn later_sum() -> i64 needs { sql.Db } fails { sql.Error } {
+    let id = sql.Db.begin(.ReadOnly)?
+    let n = sum_in(id)?
+    sql.Db.commit(id)?
+    n
+}

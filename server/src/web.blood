@@ -1,0 +1,303 @@
+/// HTTP requests and replies, and the parts of HTTP that files need.
+namespace pbvex
+
+/// A request, taken apart.
+pub struct Ask {
+    pub conn: http.ConnId
+    pub method: str
+    /// The path with its escapes, and the path without them.
+    pub raw_path: str
+    pub path: str
+    pub raw_query: str
+    pub query: Vec<(str, str)>
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    /// Names the request in errors and logs.
+    pub id: str
+}
+
+pub enum Answer {
+    Page(HttpOut),
+    /// The connection becomes an event stream.
+    Events,
+}
+
+/// The first header with this name (in lowercase), or empty.
+pub fn Ask.header(a: Ask, name: str) -> str {
+    for (k, v) in a.headers { if lower(k) == name { return v.clone() } }
+    ""
+}
+
+pub fn page(status: u16, content_type: str, body: str) -> HttpOut { HttpOut { status, headers: [("Content-Type", content_type.clone())], body: std.bytes.of_str(body) } }
+
+pub fn json_page(status: u16, body: Json) -> HttpOut { page(status, "application/json", body.encode()) }
+
+pub fn empty_page(status: u16) -> HttpOut { HttpOut { status, headers: [], body: [] } }
+
+/// Undoes percent escapes. `None` when one is malformed or the result isn't text.
+pub fn unescape(s: str, plus: bool) -> Option<str> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' {
+            if i + 2 >= s.len() { return .None }
+            let hi = hex_digit(s.byte(i + 1)) ?? return .None
+            let lo = hex_digit(s.byte(i + 2)) ?? return .None
+            out.push(hi * 16 + lo)
+            i += 3
+            continue
+        }
+        out.push(if plus && b == '+' { ' ' } else { b })
+        i += 1
+    }
+    let text = std.text.from_utf8(out) ?? return .None
+    .Some(text)
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) } else { .None }
+}
+
+pub fn parse_query(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in text.split("&") {
+        if part == "" { continue }
+        let cut = part.find("=") ?? part.len()
+        let k = unescape(part[0..cut].clone(), true) ?? continue
+        let v = unescape(part[std.num.min(cut + 1, part.len())..part.len()].clone(), true) ?? continue
+        out.push((k, v))
+    }
+    out
+}
+
+/// The text of bytes that aren't UTF-8, with U+FFFD for each that isn't ASCII.
+priv fn as_ascii(b: [u8]) -> str {
+    let out = ""
+    for x in b { std.text.push_char(mut out, std.text.Char(if x < 128 { x.to_u32() } else { 65533 })) }
+    out
+}
+
+/// Takes a request of the HTTP server apart.
+pub fn read_ask(meta: http.RequestMeta, req: http.Request) -> Ask needs { std.sys.Random } {
+    let raw_path = std.text.from_utf8_slice(req.path()) ?? "/"
+    let raw_query = std.text.from_utf8_slice(req.query()) ?? ""
+    let headers: Vec<(str, str)> = []
+    let lines = req.rx.view_of()[req.head.headers.off.to_u64()..(req.head.headers.off + req.head.headers.len).to_u64()]
+    let start: u64 = 0
+    for i in 0..lines.len {
+        if lines[i] != '\n' && i + 1 != lines.len { continue }
+        // A header that isn't text keeps its place, with a mark in it.
+        let line = std.text.from_utf8_slice(lines[start..i + 1]) ?? as_ascii(lines[start..i + 1])
+        start = i + 1
+        let colon = line.find(":") ?? continue
+        headers.push((line[0..colon].trim().clone(), line[colon + 1..line.len()].trim().clone()))
+    }
+    let a = Ask { conn: meta.conn_id, method: method_name(req.method()), raw_path: raw_path.clone(), path: unescape(raw_path, false) ?? raw_path.clone(), raw_query: raw_query.clone(), query: parse_query(raw_query), headers, body: req.body_bytes().to_vec(), id: "" }
+    let given = a.header("x-request-id")
+    a.id = if request_id_ok(given) { given } else { uuid() }
+    a
+}
+
+priv fn request_id_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    for b in std.bytes.of_str(s) { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false } }
+    true
+}
+
+pub fn uuid() -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(16) ?? Vec.filled<u8>(16, 0)
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    let h = hex(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+/// Adds a header, without what could end it early.
+pub fn HttpOut.add(mut o: HttpOut, name: str, value: str) { o.headers.push((name.clone(), value.replace("\r", " ").replace("\n", " "))) }
+
+pub fn HttpOut.into_response(o: HttpOut) -> http.Response {
+    let r = if o.body.len() == 0 { http.Response.empty(o.status) } else { http.Response.bytes(o.status, o.body.clone()) }
+    // A type on a reply without content would replace the one that a browser has cached.
+    let bare = o.status == 204 || o.status == 205 || o.status == 304
+    for (k, v) in o.headers {
+        if lower(k) == "content-type" { if !bare { r = http.Response.with_content_type(move r, v) } } else { r = http.Response.with_added_header(move r, k, v) }
+    }
+    r
+}
+
+// --- files ---
+
+/// Whether a list of ETags has this one. A weak comparison ignores `W/`.
+priv fn etag_in(list: str, tag: str, weak: bool) -> bool {
+    if list.trim() == "*" { return true }
+    for part in list.split(",") {
+        let one = part.trim().clone()
+        if one.starts_with("W/") { if !weak { continue }; one = one[2..one.len()].clone() }
+        if one == tag { return true }
+    }
+    false
+}
+
+/// Parses an HTTP date such as `Sun, 06 Nov 1994 08:49:37 GMT` to seconds.
+pub fn parse_http_date(text: str) -> Option<i64> {
+    let p: Vec<str> = []
+    for x in text.split(" ") { if x != "" { p.push(x.clone()) } }
+    if p.len() != 6 || p[5] != "GMT" || p[2].len() != 3 { return .None }
+    let month = "JanFebMarAprMayJunJulAugSepOctNovDec".find(p[2]) ?? return .None
+    if month % 3 != 0 || p[1].len() != 2 || p[3].len() != 4 || p[4].len() != 8 { return .None }
+    let m = month / 3 + 1
+    let ms = parse_stamp("${p[3]}-${if m < 10 { "0" } else { "" }}$m-${p[1]} ${p[4]}.000Z") ?? return .None
+    .Some(ms / 1000)
+}
+
+pub fn http_date(seconds: i64) -> str {
+    let s = stamp(seconds * 1000)
+    let days = seconds / 86400
+    let weekday = ((days % 7 + 11) % 7).to_u64()
+    let month = ((std.num.parse_u64(s[5..7]) ?? 1) - 1) * 3
+    "${"SunMonTueWedThuFriSat"[weekday * 3..weekday * 3 + 3]}, ${s[8..10]} ${"JanFebMarAprMayJunJulAugSepOctNovDec"[month..month + 3]} ${s[0..4]} ${s[11..19]} GMT"
+}
+
+/// Which part of `size` bytes a `Range` asks for. `Ok(None)` for all of it, and `Err` when there is no such part.
+priv fn wanted_range(header: str, size: u64) -> Result<Option<(u64, u64)>, bool> {
+    if !header.starts_with("bytes=") || header.contains(",") { return .Ok(.None) }
+    let spec = header[6..header.len()].trim().clone()
+    let dash = spec.find("-") ?? return .Ok(.None)
+    let from = spec[0..dash].clone()
+    let to = spec[dash + 1..spec.len()].clone()
+    if from == "" {
+        let n = std.num.parse_u64(to) ?? return .Ok(.None)
+        if n == 0 || size == 0 { return .Err(true) }
+        return .Ok(.Some((size - std.num.min(n, size), size)))
+    }
+    let start = std.num.parse_u64(from) ?? return .Ok(.None)
+    if start >= size { return .Err(true) }
+    if to == "" { return .Ok(.Some((start, size))) }
+    let end = std.num.parse_u64(to) ?? return .Ok(.None)
+    if end < start { return .Ok(.None) }
+    .Ok(.Some((start, std.num.min(end, size - 1) + 1)))
+}
+
+/// Applies the conditions and the range of a request. Gives the status, and which bytes to send if any.
+pub fn negotiate(a: Ask, tag: str, modified: i64, size: u64) -> (u16, u64, u64) {
+    let match_list = a.header("if-match")
+    if match_list != "" { if !etag_in(match_list, tag, false) { return (412, 0, 0) } }
+    else if parse_http_date(a.header("if-unmodified-since")) is .Some(t) { if modified > t { return (412, 0, 0) } }
+    let none = a.header("if-none-match")
+    if none != "" { if etag_in(none, tag, true) { return (304, 0, 0) } }
+    else if parse_http_date(a.header("if-modified-since")) is .Some(t) { if modified <= t { return (304, 0, 0) } }
+    let range = a.header("range")
+    if range == "" { return (200, 0, size) }
+    let only_if = a.header("if-range")
+    if only_if != "" && only_if != tag && parse_http_date(only_if) != .Some(modified) { return (200, 0, size) }
+    match wanted_range(range, size) {
+        .Ok(.None) => (200, 0, size),
+        .Ok(.Some((from, to))) => (206, from, to),
+        .Err(_) => (416, 0, 0),
+    }
+}
+
+/// How a browser saves a file, or shows it unless its type can run scripts.
+priv fn disposition(name: str, content_type: str) -> str {
+    let kind = media_type(content_type)
+    let how = if kind == "text/html" || kind == "application/xhtml+xml" || kind == "image/svg+xml" || kind == "text/xml" || kind == "application/xml" { "attachment" } else { "inline" }
+    if name == "" { return how }
+    let plain = ""
+    for b in std.bytes.of_str(name) { if b < ' ' || b > '~' || b == '"' || b == '\\' { plain.push("_") } else { plain.push(std.text.from_utf8([b]) ?? "_") } }
+    if plain == name { "$how; filename=\"$name\"" } else { "$how; filename=\"$plain\"; filename*=UTF-8''${percent(name)}" }
+}
+
+/// Answers a download of a stored file.
+pub fn download(a: Ask, f: File, cache: str) -> HttpOut needs { Workshop, Blobs } fails { FileError } {
+    let thumb = first_of(a.query, "thumb")
+    let tag = f.sha256.clone()
+    let kind = if f.content_type == "" { "application/octet-stream" } else { f.content_type.clone() }
+    let key = "${f.id}/blob"
+    let size = f.size.to_u64()
+    if thumb != "" {
+        if !strings(f.image(), "thumbs").contains(thumb) { fail FileError { code: "not_found", message: "image thumb not found" } }
+        tag = sha256_hex(std.bytes.of_str("${f.sha256}:$thumb"))
+        kind = thumb_type(kind)
+        key = "${f.id}/thumbs/$thumb/blob"
+        let have = Blobs.size(key) catch { Invalid { message } => no("internal", message)? }
+        if have is .Some(n) { size = n } else {
+            let original: Vec<u8> = Blobs.read("${f.id}/blob", 0, f.size.to_u64()) catch { Invalid { message } => no("internal", message)? }
+            let made = build_thumb(original, thumb)?
+            Blobs.put(key, made) catch { e => fail unstored(e) }
+            size = made.len()
+        }
+    }
+    let modified = (parse_stamp(f.created) ?? 0) / 1000
+    let (status, from, to) = negotiate(a, "\"$tag\"", modified, size)
+    let out = HttpOut { status, headers: [("ETag", "\"$tag\""), ("Last-Modified", http_date(modified)), ("Cache-Control", cache.clone()), ("Accept-Ranges", "bytes"), ("X-Content-Type-Options", "nosniff")], body: [] }
+    if status == 412 || status == 304 { return out }
+    if status == 416 { return HttpOut { status, headers: [("Content-Range", "bytes */$size"), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")], body: [] } }
+    out.add("Content-Type", kind)
+    out.add("Content-Disposition", disposition(f.name, kind))
+    out.add("Content-Security-Policy", "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; sandbox")
+    if thumb == "" { out.add("Digest", "sha-256=${std.enc.base64_str(unhex(f.sha256), .Standard)}") }
+    if status == 206 { out.add("Content-Range", "bytes $from-${to - 1}/$size") }
+    out.body = Blobs.read(key, from, to - from) catch { Invalid { message } => no("internal", message)? }
+    if out.body.len() != to - from { return lost()? }
+    out
+}
+
+priv fn lost<T>() -> T fails { FileError } { fail FileError { code: "internal", message: "Internal server error." } }
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        out.push((hex_digit(s.byte(i)) ?? 0) * 16 + (hex_digit(s.byte(i + 1)) ?? 0))
+        i += 2
+    }
+    out
+}
+
+priv fn static_type(name: str) -> str {
+    let dot = name.len()
+    for i in 0..name.len() { if name.byte(i) == '.' { dot = i } }
+    match lower(name[dot..name.len()].clone()) {
+        ".html" | ".htm" => "text/html; charset=utf-8", ".js" | ".mjs" => "text/javascript; charset=utf-8", ".css" => "text/css; charset=utf-8", ".json" | ".map" => "application/json",
+        ".svg" => "image/svg+xml", ".png" => "image/png", ".jpg" | ".jpeg" => "image/jpeg", ".gif" => "image/gif", ".webp" => "image/webp", ".avif" => "image/avif", ".ico" => "image/x-icon",
+        ".woff2" => "font/woff2", ".woff" => "font/woff", ".ttf" => "font/ttf", ".wasm" => "application/wasm", ".txt" => "text/plain; charset=utf-8", ".xml" => "text/xml; charset=utf-8",
+        ".pdf" => "application/pdf", ".mp4" => "video/mp4", ".webm" => "video/webm", ".mp3" => "audio/mpeg", ".webmanifest" => "application/manifest+json", _ => "application/octet-stream",
+    }
+}
+
+/// Serves a file of the public directory. With `fallback`, a page that doesn't exist gets the root's `index.html`.
+pub fn static_file(a: Ask, dir: str, fallback: bool) -> HttpOut needs { std.sys.Fs } {
+    if dir == "" { return missing_page() }
+    let path = dir.clone()
+    for part in a.path.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." || part.contains("\\") || part.contains("\0") { return missing_page() }
+        // Such as `.env` and `.git`, which can get there with a copied project.
+        if part.starts_with(".") && !(part == ".well-known" && path == dir) { return missing_page() }
+        path = "$path/$part"
+    }
+    if read_static(a, path) is .Some(out) { return out }
+    if read_static(a, "$path/index.html") is .Some(out) { return out }
+    if fallback { if read_static(a, "$dir/index.html") is .Some(out) { return out } }
+    missing_page()
+}
+
+priv fn missing_page() -> HttpOut { json_page(404, Json.object().with("status", Json.int(404)).with("message", Json.str("File not found.")).with("data", Json.object())) }
+
+priv fn read_static(a: Ask, path: str) -> Option<HttpOut> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return .None
+    if info.kind != .File { return .None }
+    let data = std.sys.Fs.read(path) ?? return .None
+    let modified = info.modified.ns / 1000000000
+    let tag = "\"${sha256_hex(data)[0..32]}\""
+    let (status, from, to) = negotiate(a, tag, modified, data.len())
+    let out = HttpOut { status, headers: [("ETag", tag), ("Last-Modified", http_date(modified)), ("Accept-Ranges", "bytes"), ("Content-Type", static_type(path).clone())], body: data.slice(from, to) }
+    if status == 206 { out.add("Content-Range", "bytes $from-${to - 1}/${data.len()}") }
+    if status == 416 { out.add("Content-Range", "bytes */${data.len()}") }
+    .Some(out)
+}
+
+priv fn method_name(m: http.Method) -> str {
+    match m { .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Delete => "DELETE", .Patch => "PATCH", .Options => "OPTIONS", _ => "OTHER" }
+}

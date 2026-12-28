@@ -143,7 +143,19 @@ describe('pbvex init', () => {
     expect(() => runCli(projectDir!, 'init')).toThrow(/--force/);
     expect(await readFile(messagesPath, 'utf8')).toBe('custom contents\n');
 
+    // A configuration that somebody has changed stays, even then.
+    const configPath = path.join(projectDir, 'pbvex', 'tsconfig.json');
+    expect(JSON.parse(await readFile(configPath, 'utf8')).compilerOptions.types).toEqual(['pbvex/globals']);
+    await writeFile(configPath, '{ "extends": "../mine.json" }\n');
     runCli(projectDir, 'init', '--force');
     expect(await readFile(messagesPath, 'utf8')).toContain("ctx.db.insert('messages'");
+    expect(await readFile(configPath, 'utf8')).toBe('{ "extends": "../mine.json" }\n');
+
+    // Nor does init touch it when it is the only file.
+    await rm(path.join(projectDir, 'pbvex'), { recursive: true });
+    await mkdir(path.join(projectDir, 'pbvex'));
+    await writeFile(configPath, '{}\n');
+    expect(() => runCli(projectDir!, 'init')).toThrow(/Refusing to overwrite/);
+    expect(await readFile(configPath, 'utf8')).toBe('{}\n');
   }, CLI_INTEGRATION_TIMEOUT_MS);
 });

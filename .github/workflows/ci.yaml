@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches:
       - master
@@ -30,12 +31,7 @@ jobs:
           package-manager-cache: false
 
       - name: Set up pnpm
-        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
-
-      - name: Set up Go for packed backend smoke test
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: backend/go.mod
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -50,16 +46,32 @@ jobs:
         run: pnpm build
 
       - name: Check generated docs are current
-        run: pnpm docs:check && pnpm docs:links
-
-      - name: Test packed packages in a clean consumer
-        run: ./scripts/pack-smoke.sh
+        run: pnpm docs:check
 
       - name: Verify generated artifacts are current
         run: git diff --exit-code
 
-  backend:
-    runs-on: ubuntu-latest
+      - name: Check, build, and test the dashboard
+        working-directory: dashboard
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm check
+          pnpm build
+          node --test test/*.test.ts
+
+      - name: Check, build, and test the site
+        working-directory: site
+        env:
+          AGENT_BROWSER_EXECUTABLE_PATH: /usr/bin/google-chrome
+        run: |
+          npm install --global agent-browser@0.37.1
+          pnpm install --frozen-lockfile
+          pnpm check
+          pnpm test
+
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -68,26 +80,188 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: backend/go.mod
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
 
-      - name: Format check
-        working-directory: backend
-        run: test -z "$(gofmt -l .)"
-
-      - name: Vet
-        working-directory: backend
-        run: go vet ./...
+      - name: Check
+        working-directory: server
+        run: blood check
 
       - name: Test
-        working-directory: backend
-        run: go test -count=1 ./...
+        working-directory: server
+        run: blood test src
 
-      - name: Race test
-        working-directory: backend
-        run: CGO_ENABLED=1 go test -race -count=1 ./...
+      - name: Lint
+        run: node scripts/blood-lint.mjs
+
+      - name: Verify the lock file and embedded sources are current
+        run: |
+          ./scripts/embed.sh server/dashboard
+          git diff --exit-code
+
+  binaries:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/server-binaries.yaml
+    with:
+      # Runners for macOS and Windows cost several times more in a private repository, so there a pull request
+      # asks for them with the label "all-platforms".
+      all-platforms: ${{ !github.event.repository.private || contains(github.event.pull_request.labels.*.name, 'all-platforms') }}
+
+  live:
+    needs: binaries
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: smoke
+            run: PBVEX_REPO="$PWD" conformance/live/smoke.sh --binary "$SERVER" --version "$(node -p "require('./package.json').version")"
+          - name: fuzz
+            run: node conformance/live/fuzz.mjs "$SERVER" conformance/app/artifact.json 30 "$GITHUB_RUN_NUMBER"
+          - name: admin
+            run: node conformance/live/admin.mjs "$SERVER"
+          - name: access
+            run: node conformance/live/access.mjs "$SERVER" conformance/app/artifact.json
+          - name: access with Postgres
+            run: |
+              docker run --detach --publish 127.0.0.1:5432:5432 --env POSTGRES_HOST_AUTH_METHOD=trust postgres:17 -c max_connections=1000
+              until psql -h 127.0.0.1 -U postgres -c 'SELECT 1' > /dev/null 2>&1; do sleep 1; done
+              for i in $(seq 30); do createdb -h 127.0.0.1 -U postgres "access$i"; urls="${urls:-} postgres://postgres@127.0.0.1:5432/access$i?sslmode=disable"; done
+              PBVEX_TEST_DATABASES="$urls" node conformance/live/access.mjs "$SERVER" conformance/app/artifact.json
+          - name: services
+            run: |
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq --no-install-recommends python3-botocore
+              /usr/bin/python3 conformance/live/services.py "$SERVER" conformance/app/artifact.json
+          - name: dashboard
+            run: |
+              npm install --global agent-browser@0.37.1
+              export AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/google-chrome
+              cd dashboard
+              pnpm install --frozen-lockfile
+              pnpm build
+              node test/pages.mjs
+              node test/real.mjs "$SERVER"
+    name: live / ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.17.0
+          package-manager-cache: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - name: Install dependencies
+        if: matrix.name == 'smoke'
+        run: |
+          pnpm install --frozen-lockfile --filter pbvex...
+          pnpm --filter pbvex... build
+
+      - name: Download binaries
+        uses: ./.github/actions/download-server-binaries
+
+      - name: Test
+        run: |
+          export SERVER="$PWD/bin/linux-x64/pbvex"
+          ${{ matrix.run }}
+
+  # Does what the documentation says, with the packages as npm would install them.
+  documentation:
+    needs: binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.17.0
+          package-manager-cache: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - name: Download binaries
+        uses: ./.github/actions/download-server-binaries
+
+      - name: Pack the packages
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          PBVEX_SERVER_BINARY="$PWD/bin/linux-x64/pbvex" pnpm server:stage:local
+          for package in protocol server pbvex client react svelte; do pnpm --dir "packages/$package" pack --pack-destination ../../dist/npm; done
+
+      - name: Test
+        env:
+          AGENT_BROWSER_EXECUTABLE_PATH: /usr/bin/google-chrome
+          DOCS_POSTGRES_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+        run: |
+          npm install --global agent-browser@0.37.1
+          node site/test/docs.mjs dist/npm
+
+  packages:
+    needs: binaries
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      ALL_PLATFORMS: ${{ !github.event.repository.private || contains(github.event.pull_request.labels.*.name, 'all-platforms') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.17.0
+          package-manager-cache: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download binaries
+        uses: ./.github/actions/download-server-binaries
+
+      - name: Test packed packages in a clean consumer
+        run: PBVEX_SERVER_BINARY=bin/linux-x64/pbvex ./scripts/pack-smoke.sh
+
+      - name: Pack every platform and try publishing
+        if: env.ALL_PLATFORMS == 'true'
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          ./scripts/release-archives.sh "$version"
+          ./scripts/pack-npm.sh
+          for package in dist/npm/*.tgz; do npm publish "$package" --dry-run --access public --tag next --provenance=false; done
 
   release-config:
     runs-on: ubuntu-latest
@@ -97,48 +271,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
-
-      - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: backend/go.mod
-
-      - name: Set up Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: 24.17.0
-          package-manager-cache: false
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build PBVex CLI
-        run: pnpm --filter pbvex... build
-
-      - name: Install actionlint
-        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
       - name: Lint workflows
         run: |
-          "$(go env GOPATH)/bin/actionlint"
+          curl -fsSL -o actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" | sha256sum -c -
+          tar -xzf actionlint.tar.gz -C "$RUNNER_TEMP" actionlint
+          rm actionlint.tar.gz
+          "$RUNNER_TEMP/actionlint"
 
-      - name: Install GoReleaser
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          distribution: goreleaser
-          version: v2.17.0
-          install-only: true
-
-      - name: Check GoReleaser configuration
-        run: goreleaser check
-
-      - name: Validate release archives
-        run: ./scripts/release-validate.sh
+      - name: Check that all versions agree
+        run: node scripts/validate-npm-release.mjs "$(node -p "require('./package.json').version")"
 
       - name: Test tag validation helper
         run: VALIDATE_TAG_TEST=1 ./scripts/validate-tag.sh

@@ -1,0 +1,482 @@
+/// Uploading, activating and rolling back deployments.
+namespace pbvex
+
+priv const KEEP_INACTIVE: i64 = 10
+priv const MAX_MIGRATED_ROWS: u64 = 10000
+priv const MAX_MIGRATED_BYTES: u64 = 67108864
+
+/// Why a deployment operation is refused. `code` is one of the protocol's.
+pub struct DeployError { pub code: str, pub message: str }
+
+/// Deployments that are compiled and ready to run.
+pub shareable service Loaded {
+    /// A deployment that is in memory. The caller releases it.
+    fn share(id: str) -> Option<std.sync.Shared<Deployment>>
+    /// Keeps a deployment, unless it is there already.
+    fn keep(move d: Deployment)
+    fn forget(id: str)
+}
+
+priv linear struct Entry { id: str, d: std.sync.Shared<Deployment> }
+
+/// Keeps every deployment that has been used, until it is forgotten.
+pub layer InMemory: Loaded {
+    let all: std.sync.Mutex<Vec<Entry>> = std.sync.Mutex.new(Vec.new_linear<Entry>())
+    defer drop_entries(move all)
+    fn share(id: str) -> Option<std.sync.Shared<Deployment>> { all.with { mut list => find_entry(list, id) } }
+    fn keep(move d: Deployment) {
+        let id = d.id.clone()
+        let fresh = Entry { id: id.clone(), d: std.sync.Shared.new(move d) }
+        all.with { mut list =>
+            take_entry(mut list, id)
+            list.push_linear(move fresh)
+        }
+    }
+    fn forget(id: str) { all.with { mut list => take_entry(mut list, id) } }
+}
+
+priv fn find_entry(list: Vec<Entry>, id: str) -> Option<std.sync.Shared<Deployment>> {
+    let all = list.view_linear()
+    for i in 0..all.len() { if all[i].id == id { return .Some(all[i].d.share()) } }
+    .None
+}
+
+priv fn drop_entry(move e: Entry) {
+    let Entry { d, .. } = move e
+    std.sync.Shared.release(move d)
+}
+
+priv fn take_entry(mut list: Vec<Entry>, id: str) {
+    let kept = Vec.new_linear<Entry>()
+    loop {
+        let e = list.pop_linear() catch { NotFound => break }
+        if e.id == id { drop_entry(move e) } else { kept.push_linear(move e) }
+    }
+    let old = std.mem.replace(mut list, move kept)
+    old.drain_with { move e => drop_entry(move e) }
+}
+
+priv fn drop_entries(move all: std.sync.Mutex<Vec<Entry>>) {
+    let list = std.sync.Mutex.into_inner(move all)
+    list.drain_with { move e => drop_entry(move e) }
+}
+
+pub fn create_deployment_tables() needs { sql.Db } fails { sql.Error } {
+    create_table("CREATE TABLE IF NOT EXISTS pbvex_deployments (id TEXT PRIMARY KEY NOT NULL, manifest TEXT NOT NULL, bundle TEXT NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL, activated INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 0)")?
+    create_table("CREATE TABLE IF NOT EXISTS pbvex_migrations (id INTEGER PRIMARY KEY, migration TEXT NOT NULL, checksum TEXT NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL, deployment TEXT NOT NULL, direction TEXT NOT NULL, applied INTEGER NOT NULL)")?
+    write_sql("CREATE INDEX IF NOT EXISTS pbvex_migrations_id ON pbvex_migrations (migration)", [])?
+}
+
+@derive(sql.Row)
+priv struct Row { id: str, manifest: str, bundle: str, hash: str, size: i64, created: i64, activated: i64, active: i64 }
+
+priv const ROW_COLUMNS: str = "id, manifest, bundle, hash, size, created, activated, active"
+
+priv fn denied<T>(code: str, message: str) -> T fails { DeployError } { fail DeployError { code: code.clone(), message: message.clone() } }
+
+priv fn find_row(id: str) -> Row needs { sql.Db } fails { DeployError } {
+    let row = sql.query_opt<Row>("SELECT $ROW_COLUMNS FROM pbvex_deployments WHERE id = ?1", [sql.text(id)]) ?? denied("internal", "database unavailable")?
+    row ?? denied("not_found", "deployment not found")?
+}
+
+pub fn active_id() -> str needs { sql.Db } fails { sql.Error } { get_state("active")? ?? "" }
+
+/// The deployment with this id, compiled if it isn't in memory yet. The caller releases it.
+pub fn load_deployment(id: str) -> std.sync.Shared<Deployment> needs { Backend, Loaded } fails { DeployError } {
+    if Loaded.share(id) is .Some(d) { return move d }
+    let row = find_row(id)?
+    let d = compile_row(row)?
+    Loaded.keep(move d)
+    match Loaded.share(id) { .Some(d) => move d, .None => fail DeployError { code: "not_found", message: "deployment not found" } }
+}
+
+priv fn row_manifest(row: Row) -> Manifest fails { DeployError } {
+    try { Manifest.parse(Json.parse(row.manifest)?)? } catch { Invalid { message } => denied("internal", "stored manifest is invalid: $message")? }
+}
+
+priv fn compile_row(row: Row) -> Deployment needs { Backend } fails { DeployError } {
+    let manifest = row_manifest(row)?
+    let program = load_bundle(row.bundle) catch { Invalid { message } => denied("activation_failed", message)? }
+    Deployment { id: row.id.clone(), hash: row.hash.clone(), manifest, program }
+}
+
+/// Stores a deployment. Sending the same one again is fine.
+pub fn upload(u: Upload) -> Json needs { Backend, Loaded } fails { DeployError } {
+    let program = load_bundle(u.code) catch { Invalid { message } => denied("invalid_function", message)? }
+    let found = registrations(program) catch { e => denied("invalid_function", e.text())? }
+    check_registrations(u.manifest, found) catch { Invalid { message } => fail DeployError { code: "invalid_function", message: message.clone() } }
+    let manifest = u.manifest.json.canonical()
+    let now = now_ms()
+    write_sql("INSERT INTO pbvex_deployments (id, manifest, bundle, hash, size, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (id) DO NOTHING", [sql.text(u.manifest.id), sql.text(manifest), sql.text(u.code), sql.text(u.hash), sql.int(u.size.to_i64()), sql.int(now)]) ?? fail DeployError { code: "internal", message: "database unavailable" }
+    let row = find_row(u.manifest.id)?
+    if row.manifest != manifest || row.hash != u.hash || row.bundle != u.code { return denied("invalid_function", "deployment id already exists with different content")? }
+    Loaded.keep(Deployment { id: u.manifest.id.clone(), hash: u.hash.clone(), manifest: u.manifest.clone(), program })
+    forget_old(row.id) ?? {}
+    Json.object().with("deploymentId", Json.str(row.id)).with("bundleHash", Json.str(row.hash)).with("acceptedAt", Json.str(iso_ms(row.created)))
+}
+
+/// Deletes the oldest deployments that nothing needs anymore: not the active one, not the one to roll
+/// back to, and none with jobs waiting.
+priv fn forget_old(newest: str) needs { sql.Db, Loaded } fails { sql.Error } {
+    let old = sql.query_as<Id>("SELECT id FROM pbvex_deployments WHERE active = 0 AND id <> ?1 AND id <> COALESCE((SELECT value FROM pbvex_state WHERE key = 'previous'), '') AND id NOT IN (SELECT deployment FROM pbvex_jobs WHERE status IN ('pending', 'running')) ORDER BY created DESC, id DESC LIMIT 1000000 OFFSET ?2", [sql.text(newest), sql.int(KEEP_INACTIVE - 1)])?
+    for d in old {
+        write_sql("DELETE FROM pbvex_deployments WHERE id = ?1 AND active = 0", [sql.text(d.id)])?
+        Loaded.forget(d.id)
+    }
+}
+
+/// A deployment as the admin API reports it.
+priv fn Row.describe(r: Row) -> Json fails { DeployError } {
+    let manifest = Json.parse(r.manifest) catch { Invalid { .. } => denied("internal", "stored manifest is invalid")? }
+    let bundle = Json.object().with("js", Json.str(std.enc.base64_str(std.bytes.of_str(r.bundle), .Standard))).with("sha256", Json.str(r.hash)).with("size", Json.int(r.size))
+    let out = Json.object().with("deploymentId", Json.str(r.id)).with("manifest", manifest).with("bundle", bundle).with("createdAt", Json.str(iso_ms(r.created)))
+    if r.activated != 0 { out.set("activatedAt", Json.str(iso_ms(r.activated))) }
+    out.with("active", .Bool(r.active != 0))
+}
+
+pub fn describe_deployment(id: str) -> Json needs { sql.Db } fails { DeployError } { find_row(id)?.describe()? }
+
+pub fn list_deployments() -> Json needs { sql.Db } fails { DeployError } {
+    let rows = sql.query_as<Row>("SELECT $ROW_COLUMNS FROM pbvex_deployments ORDER BY created DESC, id DESC", []) ?? denied("internal", "database unavailable")?
+    let list: Vec<Json> = []
+    for r in rows { list.push(r.describe()?) }
+    Json.object().with("deployments", .Arr(list))
+}
+
+// --- planning ---
+
+priv struct Chain { table: str, steps: Vec<Migration> }
+
+/// What a table's documents look like, which is what migrations refer to.
+priv fn document_hash(schema: Json, table: str) -> Option<str> {
+    let .Some(t) = schema_table(schema, table) else { return .None }
+    let fields: Json = Json.object()
+    if t.get("fields") is .Some(f) { fields = f.to_owned() }
+    .Some(json_hash(Json.object().with("type", Json.str("object")).with("shape", fields)))
+}
+
+/// The migrations that lead from one manifest's schema to another's, by table.
+priv fn plan_migrations(source: Json, target: Manifest) -> Vec<Chain> fails { Invalid } {
+    let plans: Vec<Chain> = []
+    for t in member_list(target.schema, "tables") {
+        let table = t.text("tableName") ?? ""
+        let goal = document_hash(target.schema, table) ?? ""
+        let known: Vec<Migration> = []
+        for m in target.migrations {
+            if m.table != table { continue }
+            for k in known { if k.source_hash == m.source_hash { return bad("ambiguous migration chain for table \"$table\"")? } }
+            known.push(m.clone())
+        }
+        for m in known {
+            let at = m.target_hash.clone()
+            let steps: u64 = 0
+            while at != goal {
+                if steps > known.len() { return bad("cyclic migration chain for table \"$table\"")? }
+                at = (step_from(known, at) ?? bad("migration chain for table \"$table\" does not reach target schema")?).target_hash.clone()
+                steps += 1
+            }
+        }
+        let at = document_hash(source, table) ?? continue
+        let steps: Vec<Migration> = []
+        while at != goal {
+            let next = step_from(known, at)
+            let .Some(m) = next else {
+                if known.len() > 0 { return bad("migration chain from active schema for table \"$table\" does not reach target schema")? }
+                break
+            }
+            if steps.len() > known.len() { return bad("cyclic migration chain")? }
+            at = m.target_hash.clone()
+            steps.push(m)
+        }
+        if steps.len() > 0 { plans.push(Chain { table, steps }) }
+    }
+    plans.sort_by() { a, b => a.steps[0].id.cmp(b.steps[0].id) }
+    plans
+}
+
+priv fn step_from(known: Vec<Migration>, hash: str) -> Option<Migration> {
+    for m in known { if m.source_hash == hash { return .Some(m.clone()) } }
+    .None
+}
+
+priv fn check_history(m: Migration) needs { sql.Db } fails { sql.Error, Invalid } {
+    if sql.scalar<i64>("SELECT count(*) FROM pbvex_migrations WHERE migration = ?1 AND NOT (checksum = ?2 AND source = ?3 AND target = ?4)", [sql.text(m.id), sql.text(m.checksum), sql.text(m.source_hash), sql.text(m.target_hash)])? > 0 { fail Invalid { message: "migration id was reused with different content" } }
+}
+
+// --- switching ---
+
+/// How much a switch has read and written so far.
+priv struct Work { rows: u64 = 0, bytes: u64 = 0, table: str = "" }
+
+priv fn Work.charge(mut b: Work, bytes: u64) fails { Invalid } {
+    b.bytes += bytes
+    if b.bytes > MAX_MIGRATED_BYTES || b.rows > MAX_MIGRATED_ROWS { fail Invalid { message: over_limit(b.table) } }
+}
+
+/// How messages name a table. Names come from the manifest, so the deployer knows them.
+priv fn table_label(m: Manifest, space: str, table: str) -> str {
+    for x in m.mounts { if x.space == space { return "table \"$table\" of component \"${x.path}\"" } }
+    "table \"$table\""
+}
+
+priv fn over_limit(label: str) -> str {
+    "$label: its documents have to be read and written again for the new schema, and one deployment can do that for at most $MAX_MIGRATED_ROWS documents and ${MAX_MIGRATED_BYTES / 1048576} MB together"
+}
+
+/// Says which field of a stored document doesn't fit, without any of its values.
+priv fn misfit(scope: Scope, label: str, shape: Json, old: Json, doc: Json, cause: str) -> str {
+    if cause == "write failed" || cause == "database unavailable" { return "$label: a document couldn't be written" }
+    let why = provide { ScopeIds(scope) } { explain_document(table_fields(shape), doc, .Some(old.clone())) }
+    "$label has a document that doesn't fit the new schema: ${why ?? "it doesn't fit as a whole, for example because it is too large"}. Add a migration for this table, or make the schema accept what is stored"
+}
+
+/// The schemas that a manifest gives each namespace.
+priv fn spaces(m: Manifest) -> Vec<(str, Json)> {
+    let out: Vec<(str, Json)> = [(ROOT_NAMESPACE, m.schema.clone())]
+    for x in m.mounts { out.push((x.space.clone(), x.schema.clone())) }
+    out
+}
+
+priv fn space_schema(m: Manifest, space: str) -> Json {
+    for (name, schema) in spaces(m) { if name == space { return schema.clone() } }
+    Json.object()
+}
+
+/// Brings stored documents and tables from one manifest's schema to another's. `code` is the deployment
+/// whose migrations run: the new one when activating, the old one when rolling back.
+priv fn change_schema(from: Manifest, to: Manifest, code: Deployment, down: bool, keys: KeyRing, now: i64) -> Work needs { Backend } fails { sql.Error, Invalid, DeployError } {
+    let owner = code.manifest
+    let plans = plan_migrations(if down { to.schema } else { from.schema }, owner) catch { Invalid { message } => bad("migration planning failed: $message")? }
+    if down { plans = backwards(plans) }
+    for m in owner.migrations { check_history(m)? }
+    for mount in to.mounts {
+        provide { ScopeIds(scope_for(to, mount.space, mount.schema, keys)) } {
+            let _ = component_args(mount) catch { Invalid { .. } => fail DeployError { code: "internal", message: "component \"${mount.path}\" mount args authentication failed" } }
+        }
+    }
+    let names: Set<str> = Set.new()
+    let migrated: Set<str> = Set.new()
+    for p in plans { let _ = migrated.insert(p.table.clone()) }
+    for (space, schema) in spaces(to) {
+        for t in member_list(schema, "tables") {
+            let table = t.text("tableName") ?? ""
+            if !names.insert(lower(physical_name(space, table))) { return denied("activation_failed", "${table_label(to, space, table)}: its name can't be told from that of another table")? }
+            // Tables whose documents stay as they are can have any size.
+            let moved = space == ROOT_NAMESPACE && migrated.contains(table)
+            if !moved && fields_stay(space_schema(from, space), t) { continue }
+            if count_rows(space, table)? > MAX_MIGRATED_ROWS { return denied("activation_failed", over_limit(table_label(to, space, table)))? }
+        }
+    }
+    let budget = Work {}
+    let done: Set<str> = Set.new()
+    for p in plans {
+        let steps = p.steps.clone()
+        if down { steps = []; for i in 0..p.steps.len() { steps.push(p.steps[p.steps.len() - 1 - i].clone()) } }
+        let scope = scope_for(to, ROOT_NAMESPACE, to.schema, keys)
+        let .Some(shape) = schema_table(to.schema, p.table) else { continue }
+        // Columns first, so that rewritten rows have somewhere to put their sort keys.
+        reshape_table(ROOT_NAMESPACE, shape)?
+        budget.table = table_label(to, ROOT_NAMESPACE, p.table)
+        for row in all_rows(ROOT_NAMESPACE, p.table)? {
+            budget.rows += 1
+            budget.charge(row.data.len())?
+            let doc = Json.parse(row.data)?
+            for m in steps { doc = migrate_one(code, scope, m, p.table, row, doc, down, now, mut budget)? }
+            budget.charge(scope.rewrite(p.table, row.id, doc) catch { Invalid { message } => denied<u64>("activation_failed", misfit(scope, budget.table, shape, Json.object(), doc, message))? })?
+        }
+        for m in steps {
+            write_sql("INSERT INTO pbvex_migrations (migration, checksum, source, target, deployment, direction, applied) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", [sql.text(m.id), sql.text(m.checksum), sql.text(m.source_hash), sql.text(m.target_hash), sql.text(code.id), sql.text(if down { "down" } else { "up" }), sql.int(now)])?
+        }
+        let _ = done.insert(p.table.clone())
+    }
+    for (space, schema) in spaces(to) {
+        let before = space_schema(from, space)
+        let scope = scope_for(to, space, schema, keys)
+        for t in member_list(schema, "tables") {
+            let table = t.text("tableName") ?? ""
+            if space == ROOT_NAMESPACE && done.contains(table) { continue }
+            reshape_table(space, t)?
+            // New indexes are filled by the database.
+            if fields_stay(before, t) { continue }
+            budget.table = table_label(to, space, table)
+            let old: Json = if schema_table(before, table) is .Some(x) { table_fields(x) } else { Json.object() }
+            // The rows must fit the new schema, and defaults are filled in.
+            for row in all_rows(space, table)? {
+                budget.rows += 1
+                budget.charge(row.data.len())?
+                let doc = Json.parse(row.data)?
+                budget.charge(scope.rewrite(table, row.id, doc) catch { Invalid { message } => denied<u64>("activation_failed", misfit(scope, budget.table, t, old, doc, message))? })?
+            }
+        }
+    }
+    budget
+}
+
+/// Whether a table has the same fields as before, so that its documents still fit.
+priv fn fields_stay(before: Json, table: Json) -> bool {
+    let .Some(old) = schema_table(before, table.text("tableName") ?? "") else { return false }
+    table_fields(old).canonical() == table_fields(table).canonical()
+}
+
+priv fn backwards(plans: Vec<Chain>) -> Vec<Chain> {
+    let out: Vec<Chain> = []
+    for i in 0..plans.len() { out.push(plans[plans.len() - 1 - i].clone()) }
+    out
+}
+
+priv fn scope_for(m: Manifest, space: str, schema: Json, keys: KeyRing) -> Scope {
+    Scope { deployment: m.id.clone(), space: space.clone(), schema: schema.clone(), keys: keys.clone(), writable: true, function: "", args: Json.Null, max_bytes: 0 }
+}
+
+/// Runs one migration on one document, checking the document on both sides.
+priv fn migrate_one(code: Deployment, scope: Scope, m: Migration, table: str, row: RawRow, doc: Json, down: bool, now: i64, mut budget: Work) -> Json needs { Backend } fails { Invalid } {
+    provide { ScopeIds(scope) } {
+        let input = normalize_value(if down { m.to } else { m.from }, doc) catch { Invalid { .. } => bad("migration source document invalid")? }
+        budget.charge(input.canonical().len())?
+        input.set("_id", Json.str(scope.keys.sign_id(ROOT_NAMESPACE, table, row.id)))
+        input.set("_creationTime", Json.int(parse_stamp(row.created) ?? 0))
+        let output = migrate_document(code.program, m.id, if down { "down" } else { "up" }, input, now) catch { _ => bad("migration \"${m.id}\" failed")? }
+        if !(output is .Obj(_)) || output.get("_id") is .Some(_) || output.get("_creationTime") is .Some(_) { return bad("migration output invalid")? }
+        budget.charge(output.canonical().len())?
+        let next = normalize_value(if down { m.from } else { m.to }, output) catch { Invalid { .. } => bad("migration target document invalid")? }
+        budget.charge(next.canonical().len())?
+        next
+    }
+}
+
+priv fn warnings(b: Work) -> Option<Json> {
+    let used = std.num.max(b.rows * 100 / MAX_MIGRATED_ROWS, b.bytes * 100 / MAX_MIGRATED_BYTES)
+    if used < 80 { return .None }
+    .Some(.Arr([Json.object().with("code", Json.str("transactional_migration_utilization")).with("rows", Json.int(b.rows.to_i64())).with("rowLimit", Json.int(MAX_MIGRATED_ROWS.to_i64())).with("estimatedBytes", Json.int(b.bytes.to_i64())).with("byteLimit", Json.int(MAX_MIGRATED_BYTES.to_i64())).with("utilizationPercent", Json.int(used.to_i64()))]))
+}
+
+/// Makes `next` the active deployment, inside a transaction.
+priv fn switch_to(next: str, current: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    write_sql("UPDATE pbvex_deployments SET active = 0 WHERE active <> 0", [])?
+    write_sql("UPDATE pbvex_deployments SET active = 1, activated = ?2 WHERE id = ?1", [sql.text(next), sql.int(now)])?
+    set_state("active", next)?
+    set_state("previous", current)?
+}
+
+priv fn empty_manifest() -> Manifest { Manifest { id: "", functions: [], limits: Limits { upload_bytes: 0, args_bytes: 0, return_bytes: 0, timeout_ms: 0 }, schema: Json.object(), mounts: [], emails: [], crons: [], migrations: [], json: Json.object() } }
+
+priv fn activated(row: Row, previous: str) -> Json {
+    let out = Json.object().with("deploymentId", Json.str(row.id)).with("activatedAt", Json.str(iso_ms(row.activated)))
+    if previous != "" { out.set("previousDeploymentId", Json.str(previous)) }
+    out
+}
+
+priv fn previous_id() -> str needs { sql.Db } fails { DeployError } {
+    let found = get_state("previous") catch { _ => denied("internal", "database unavailable")? }
+    found ?? ""
+}
+
+/// The names, in quotes, of what a schema change reads and writes: the history, and the tables of these
+/// manifests that exist. Empty for SQLite.
+priv fn held_tables(a: Manifest, b: Manifest) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    if !on_postgres() { return [] }
+    let out: Vec<str> = ["pbvex_migrations"]
+    let all = spaces(a)
+    for x in spaces(b) { all.push(x.clone()) }
+    for (space, schema) in all {
+        for t in member_list(schema, "tables") {
+            let name = physical_name(space, t.text("tableName") ?? "")
+            if table_exists(name)? && !out.contains(quote_name(name)) { out.push(quote_name(name)) }
+        }
+    }
+    out
+}
+
+priv fn activate_once(id: str, next: Deployment, keys: KeyRing, now: i64, conflict: std.sync.Atomic<bool>) -> Work needs { Backend } fails { DeployError } {
+    provide { NoteConflicts(conflict) } { try {
+        let before = active_id()?
+        let held = held_tables(if before == "" { empty_manifest() } else { row_manifest(find_row(before)?)? }, next.manifest)?
+        sql.tx_with(write_mode()) { mut t => provide { sql.InTx(t.id()) } {
+            hold_tables(held)?
+            let current = active_id()?
+            if current == id { fail DeployError { code: "already_active", message: "" } }
+            if current != before && on_postgres() {
+                // The tables that were taken are those of another deployment.
+                conflict.store(true, .Release)
+                fail sql.Error.Busy
+            }
+            let from: Manifest = if current == "" { empty_manifest() } else { row_manifest(find_row(current)?)? }
+            let used = change_schema(from, next.manifest, next, false, keys, now)?
+            switch_to(id, current, now)?
+            used
+        } }?
+    } catch {
+        DeployError { code, message } => {
+            fail DeployError { code: code.clone(), message: message.clone() }
+        },
+        Invalid { message } => fail DeployError { code: "activation_failed", message: message.clone() },
+        _ => fail DeployError { code: "internal", message: "database unavailable" },
+    } }
+}
+
+priv fn rollback_once(id: str, previous: str, current: Deployment, target: Manifest, keys: KeyRing, now: i64, conflict: std.sync.Atomic<bool>) needs { Backend } fails { DeployError } {
+    provide { NoteConflicts(conflict) } { try {
+        let held = held_tables(current.manifest, target)?
+        sql.tx_with(write_mode()) { mut t => provide { sql.InTx(t.id()) } {
+            hold_tables(held)?
+            if active_id()? != id || (get_state("previous")? ?? "") != previous { fail Invalid { message: "active deployment changed" } }
+            let _ = change_schema(current.manifest, target, current, true, keys, now)?
+            switch_to(previous, id, now)?
+        } }?
+    } catch {
+        DeployError { code, message } => fail DeployError { code: code.clone(), message: message.clone() },
+        Invalid { message } => fail DeployError { code: "activation_failed", message: message.clone() },
+        _ => fail DeployError { code: "internal", message: "database unavailable" },
+    } }
+}
+
+pub fn activate(id: str, atomic: bool, keys: KeyRing) -> Json needs { Backend, Loaded } fails { DeployError } {
+    if !atomic { return denied("activation_failed", "activation must be atomic")? }
+    let row = find_row(id)?
+    if row.active != 0 { return activated(row, previous_id()?) }
+    let next = compile_row(row)?
+    let found = registrations(next.program) catch { e => denied("activation_failed", e.text())? }
+    check_registrations(next.manifest, found) catch { Invalid { message } => fail DeployError { code: "activation_failed", message: message.clone() } }
+    let now = now_ms()
+    let conflict: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let tries: u64 = 0
+    let used = loop {
+        let out: Result<Work, DeployError> = try activate_once(id, next, keys, now, conflict)
+        match out {
+            .Ok(w) => { break w },
+            .Err(e) => {
+                if try_again(conflict, mut tries) { continue }
+                if e.code == "already_active" { return activated(find_row(id)?, previous_id()?) }
+                fail e
+            },
+        }
+    }
+    Loaded.keep(move next)
+    let out = activated(find_row(id)?, previous_id()?)
+    if warnings(used) is .Some(w) { out.set("warnings", w) }
+    out
+}
+
+/// Goes back to the deployment that was active before, undoing the migrations of the active one.
+pub fn rollback(id: str, keys: KeyRing) -> Json needs { Backend, Loaded } fails { DeployError } {
+    let row = find_row(id)?
+    if row.active == 0 { return denied("activation_failed", "only the active deployment can be rolled back")? }
+    let previous = previous_id()?
+    if previous == "" { return denied("not_found", "no active deployment")? }
+    let current = compile_row(row)?
+    let target = row_manifest(find_row(previous)?)?
+    let now = now_ms()
+    let conflict: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let tries: u64 = 0
+    loop {
+        let out: Result<(), DeployError> = try rollback_once(id, previous, current, target, keys, now, conflict)
+        match out {
+            .Ok(_) => { break },
+            .Err(e) => {
+                if try_again(conflict, mut tries) { continue }
+                fail e
+            },
+        }
+    }
+    Json.object().with("deploymentId", Json.str(id)).with("rolledBackAt", Json.str(iso_ms(now))).with("restoredDeploymentId", Json.str(previous))
+}

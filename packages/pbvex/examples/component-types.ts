@@ -195,3 +195,29 @@ const _badSecureEnv = secureFns.query({ handler: async (ctx) => ctx.env.DATABASE
 defineApp({ components: [{ component: counter, name: 'bypass', args: { label: 'x' } }] });
 
 export { counter, optComp, defComp, settings, plain, secure, required, getLabel, getOpt, getDef, checkKey, getRetries };
+
+// ---------------------------------------------------------------------------
+// Arguments of component functions
+// ---------------------------------------------------------------------------
+
+const echo = fns.mutation({
+  args: { value: v.string(), times: v.optional(v.number()) },
+  returns: v.string(),
+  handler: async (_ctx, args) => {
+    const value: string = args.value;
+    // @ts-expect-error a string is not a number
+    const wrong: number = args.value;
+    // @ts-expect-error not among the declared arguments
+    void args.missing;
+    return `${value}${args.times ?? 1}${wrong}`;
+  },
+});
+void echo;
+
+// Without declared arguments there are none to read.
+fns.query({
+  handler: async (_ctx, args) => {
+    const value: never = args.value!;
+    return value;
+  },
+});

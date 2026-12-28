@@ -1,0 +1,8 @@
+namespace pbvex
+
+test "S3 signature matches the published example" {
+    let b = Bucket { name: "examplebucket", area: "us-east-1", endpoint: "https://s3.amazonaws.com", key: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", path_style: false }
+    let none = sha256_hex([])
+    let got = s3_signature(b, "GET", "/test.txt", "", [("host", "examplebucket.s3.amazonaws.com"), ("range", "bytes=0-9"), ("x-amz-content-sha256", none.clone()), ("x-amz-date", "20130524T000000Z")], none, "20130524T000000Z")
+    assert got.ends_with("Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+}

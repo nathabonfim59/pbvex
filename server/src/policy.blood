@@ -1,0 +1,280 @@
+/// The operator's policy service, asked over a Unix socket before functions run and before bytes are stored.
+/// The protocol is described in PBVex's hosting documents: JSON over HTTP/1.1, version 1.
+namespace pbvex
+
+priv const POLICY_MAX: u64 = 16384
+
+/// Why a question failed that surely didn't reach the service.
+priv const NOBODY_THERE: str = "policy service isn't there"
+
+/// One question to the policy service.
+pub shareable service Policy { fn ask(path: str, body: Json) -> Json fails { Invalid } }
+
+/// A policy service that listens on `socket`. Each question uses its own connection.
+pub layer SocketPolicy(socket: str, timeout_ms: u64): Policy needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn ask(path: str, body: Json) -> Json fails { Invalid } {
+        let text = body.encode()
+        if text.len() > POLICY_MAX { return bad("policy request is too large")? }
+        let fd = try { provide { std.sys.Unix.Live } { std.sys.Unix.connect(socket)? } } catch { _ => fail Invalid { message: NOBODY_THERE } }
+        let got: Result<Json, Invalid> = try { exchange(fd, path, text, std.sys.Clock.now() + timeout_ms * 1000000)? }
+        std.sys.Net.close_quiet(move fd)
+        got?
+    }
+}
+
+priv fn exchange(fd: std.os.Fd, path: str, text: str, deadline: u64) -> Json needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid } {
+    std.sys.Net.send(fd, std.bytes.of_str("POST /v1/$path HTTP/1.1\r\nHost: policy\r\nContent-Type: application/json\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text")) catch { _ => fail Invalid { message: "policy service unavailable" } }
+    let all: Vec<u8> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline || all.len() > POLICY_MAX + 4096 { return bad("policy service unavailable")? }
+        let more = hear_from(fd, deadline - now) catch { _ => bad("policy service unavailable")? }
+        if more.len() == 0 { break }
+        for b in more { all.push(b) }
+        if whole_reply(all) is .Some(done) { return read_reply(done)? }
+    }
+    fail Invalid { message: "policy service unavailable" }
+}
+
+/// Status and body, once all of the body is there.
+priv fn whole_reply(all: [u8]) -> Option<(u64, str)> {
+    let text = std.text.from_utf8_slice(all) ?? return .None
+    let end = text.find("\r\n\r\n") ?? return .None
+    let head = lower(text[0..end].clone())
+    if head.len() < 12 { return .None }
+    let status = std.num.parse_u64(piece(head, 9, 12) ?? "") ?? return .None
+    let body = text[end + 4..text.len()].clone()
+    let at = head.find("\r\ncontent-length:") ?? head.len()
+    if at < head.len() {
+        let from = at + 17
+        let stop = head.find_from("\r\n", from) ?? head.len()
+        let n = std.num.parse_u64(head[from..stop].trim()) ?? return .None
+        if body.len() < n { return .None }
+        return .Some((status, piece(body, 0, n) ?? return .None))
+    }
+    if head.contains("\r\ntransfer-encoding: chunked") {
+        if unchunk(body) is .Some(b) { return .Some((status, b)) }
+    }
+    .None
+}
+
+/// Joins the chunks of a body, once the last one is there.
+priv fn unchunk(body: str) -> Option<str> {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let end = body.find_from("\r\n", at) ?? return .None
+        let size: u64 = 0
+        for b in std.bytes.of_str(piece(body, at, end) ?? return .None) {
+            if size > POLICY_MAX { return .None }
+            size = size * 16 + (std.enc.hex_nibble(b) ?? return .None).to_u64()
+        }
+        if size == 0 { return .Some(out) }
+        if end + 4 + size > body.len() { return .None }
+        out.push(piece(body, end + 2, end + 2 + size) ?? return .None)
+        at = end + 4 + size
+    }
+}
+
+priv fn read_reply(reply: (u64, str)) -> Json fails { Invalid } {
+    let (status, body) = reply
+    if status != 200 { return bad("policy service unavailable")? }
+    if body.len() > POLICY_MAX { return bad("invalid policy response")? }
+    let j = Json.parse(body) ?? bad("invalid policy response")?
+    if !(j is .Obj(_)) { return bad("invalid policy response")? }
+    j
+}
+
+/// Protocol identifiers: 1 to 128 letters, digits and `_-.:/`.
+pub fn policy_token(s: str) -> bool {
+    if s.len() == 0 || s.len() > 128 { return false }
+    for b in std.bytes.of_str(s) { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || byte_in(b, "_-.:/")) { return false } }
+    true
+}
+
+/// Fails unless the service speaks this protocol and accounts for stored bytes.
+pub fn greet_policy() needs { Policy } fails { Invalid } {
+    let h = Policy.ask("hello", Json.object())?
+    if h.text("version") != .Some("1") { fail Invalid { message: "the policy service speaks another protocol version" } }
+    if !strings(h, "capabilities").contains("storage.reserve") { fail Invalid { message: "the policy service must support storage.reserve" } }
+}
+
+/// A decision: whether something may happen, and the reservation that was made for it.
+priv struct Ruling { allowed: bool, code: str, version: str, reservation: str }
+
+priv fn read_ruling(j: Json, reserves: bool) -> Ruling fails { Invalid } {
+    let allowed = j.get("allowed") is .Some(.Bool(true))
+    let r = Ruling { allowed, code: j.text("code") ?? "", version: j.text("policyVersion") ?? "", reservation: j.text("reservationId") ?? "" }
+    if !policy_token(r.version) || !policy_token(r.code) || (allowed && reserves && !policy_token(r.reservation)) { return bad("invalid policy response")? }
+    r
+}
+
+/// Asks up to `times` times, with the same content each time. While nobody is there, it goes on for up to
+/// `patience_ms`.
+priv fn ask_again(path: str, body: Json, times: u64, patience_ms: u64 = 0) -> Json needs { Policy, std.sys.Clock } fails { Invalid } {
+    let end = std.sys.Clock.now() + patience_ms * 1000000
+    let left = times
+    loop {
+        match try Policy.ask(path, body) {
+            .Ok(j) => return j,
+            .Err(e) => {
+                if left > 1 { left -= 1 } else if e.message != NOBODY_THERE || std.sys.Clock.now() >= end { fail Invalid { message: e.message.clone() } }
+            },
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+    }
+}
+
+// --- running functions ---
+
+/// What the policy service has not acknowledged yet. It is sent again with the same content, which the service counts once.
+priv struct Owed {
+    path: str
+    body: Json
+    /// For a lost admission: the operation to release if the service admitted it.
+    unused: Option<Json>
+}
+
+/// Admits every run through the policy service and reports how it went. When a report is lost, nothing more runs
+/// until `settle` has delivered it, because until then the service doesn't know what is running.
+/// Everything may run when `on` is false, as without a policy service.
+pub layer PolicyGate(on: bool, session: str): Gate needs { Policy, Logs, std.sys.Clock, std.sys.Random } {
+    let owed: std.sync.Mutex<Vec<Owed>> = std.sync.Mutex.new<Vec<Owed>>([])
+    let behind: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    defer drop_owed(move owed)
+    fn enter(run: Run) -> Option<Pass> {
+        if !on { return .Some(Pass { reservation: "", version: "" }) }
+        if behind.load(.Acquire) { return .None }
+        let id = random_hex(16) ?? return .None
+        let ask = Json.object().with("requestId", Json.str(id)).with("capability", Json.str("function.execute")).with("operation", run.operation(session))
+        let ruling = try { read_ruling(ask_again("admit", ask, 2)?, true)? } catch { Invalid { message } => {
+            // When nobody was there, nothing is uncertain: the service is being restarted, for example.
+            if message != NOBODY_THERE { owe(owed, behind, [Owed { path: "admit", body: ask, unused: .Some(run.operation(session)) }], "admission", run.id) }
+            return .None
+        } }
+        if !ruling.allowed { return .None }
+        let pass = Pass { reservation: ruling.reservation, version: ruling.version }
+        let start = run_event(run.operation(session), pass, count.fetch_add(1, std.sync.Ordering.AcqRel), "started", "", 0) ?? return .None
+        if !report(start, 2) {
+            let end = run_event(run.operation(session), pass, count.fetch_add(1, std.sync.Ordering.AcqRel), "completed", "canceled", 0) ?? Json.object()
+            owe(owed, behind, [Owed { path: "events", body: start, unused: .None }, Owed { path: "events", body: end, unused: .None }], "started", run.id)
+            return .None
+        }
+        .Some(pass)
+    }
+    fn leave(run: Run, pass: Pass, elapsed_ns: u64, failure: str) {
+        if !on { return }
+        let how = match failure { "" => "success", "timeout" => "timeout", "canceled" => "canceled", _ => "error" }
+        let end = run_event(run.operation(session), pass, count.fetch_add(1, std.sync.Ordering.AcqRel), "completed", how, elapsed_ns / 1000) ?? return
+        if !report(end, 3) { owe(owed, behind, [Owed { path: "events", body: end, unused: .None }], "completed", run.id) }
+    }
+    fn settle() {
+        if !behind.load(.Acquire) { return }
+        loop {
+            let next: Option<Owed> = owed.with { mut v => if v.len() == 0 { behind.store(false, .Release); .None } else { .Some(v[0].clone()) } }
+            let .Some(o) = next else { break }
+            let answer = Policy.ask(o.path, o.body) catch { Invalid { .. } => return }
+            let more: Option<Owed> = .None
+            if o.unused is .Some(operation) {
+                let ruling = read_ruling(answer, true) catch { Invalid { .. } => return }
+                if ruling.allowed {
+                    let pass = Pass { reservation: ruling.reservation, version: ruling.version }
+                    more = .Some(Owed { path: "events", body: run_event(operation, pass, count.fetch_add(1, std.sync.Ordering.AcqRel), "released", "canceled", 0) ?? return, unused: .None })
+                }
+            } else if answer.text("eventId") != o.body.text("eventId") { return }
+            owed.with { mut v => match more { .Some(m) => { v[0] = m }, .None => { let _ = v.remove(0) ?? return } } }
+        }
+        Logs.write("info", "PBVex told the hosting policy service everything it had missed; functions run again", Json.object())
+    }
+}
+
+priv fn drop_owed(move m: std.sync.Mutex<Vec<Owed>>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn owe(owed: std.sync.Mutex<Vec<Owed>>, behind: std.sync.Atomic<bool>, what: Vec<Owed>, reason: str, id: str) needs { Logs } {
+    owed.with { mut v => {
+        for o in what { v.push(o.clone()) }
+        behind.store(true, .Release)
+    } }
+    Logs.write("error", "hosting policy reporting failed; no function runs until the report is delivered", Json.object().with("reason", Json.str(reason)).with("invocationId", Json.str(id)))
+}
+
+priv fn run_event(operation: Json, pass: Pass, sequence: u64, phase: str, how: str, micros: u64) -> Option<Json> needs { std.sys.Clock, std.sys.Random } {
+    let id = random_hex(16) ?? return .None
+    let e = Json.object().with("eventId", Json.str(id)).with("sequence", Json.int(sequence.to_i64())).with("operation", operation.clone()).with("reservationId", Json.str(pass.reservation)).with("policyVersion", Json.str(pass.version)).with("phase", Json.str(phase))
+    if how != "" { e.set("outcome", Json.str(how)) }
+    e.set("at", Json.str(iso_ms(now_ms())))
+    e.set("durationMicros", Json.int(micros.to_i64()))
+    .Some(e)
+}
+
+priv fn report(e: Json, times: u64) -> bool needs { Policy, std.sys.Clock } {
+    let ack = ask_again("events", e, times, 1000) catch { Invalid { .. } => return false }
+    ack.text("eventId") == e.text("eventId")
+}
+
+priv fn Run.operation(r: Run, session: str) -> Json {
+    let kind = match r.kind { "httpAction" => "http", _ => r.kind.clone() }
+    let origin = match r.origin { "rpc" | "admin" => "call", "cron" => "scheduler", _ => r.origin.clone() }
+    let o = Json.object().with("id", Json.str(r.id)).with("rootId", Json.str(if r.root == "" { r.id } else { r.root }))
+    if r.parent != "" { o.set("parentId", Json.str(r.parent)) }
+    o.set("sessionId", Json.str(session))
+    o.set("kind", Json.str(kind))
+    o.set("origin", Json.str(origin))
+    for (k, v) in [("deploymentId", r.deployment.clone()), ("functionName", r.function.clone()), ("namespace", r.space.clone())] { if policy_token(v) { o.set(k, Json.str(v)) } }
+    o
+}
+
+// --- environment variables ---
+
+/// Asks before giving a component an environment variable.
+pub layer PolicyVars(on: bool, all: Map<str, str>): Vars needs { Policy } {
+    fn lookup(name: str) -> Option<str> fails { Invalid } {
+        if !on { return all.lookup(name) }
+        let capability = "environment.read/$name"
+        if name == "" || !policy_token(capability) { return bad("invalid environment variable name")? }
+        if !read_ruling(Policy.ask("check", Json.object().with("capability", Json.str(capability)))?, false)?.allowed { return bad("environment read rejected by hosting policy")? }
+        all.lookup(name)
+    }
+}
+
+// --- stored bytes ---
+
+pub const QUOTA_DENIED: str = "storage quota denied"
+
+/// Reserves bytes before they are stored, and gives them back once they are gone.
+pub layer MeteredBlobs(on: bool): Blobs needs { Blobs, Policy, Logs, std.sys.Clock, std.sys.Random } {
+    fn put(key: str, data: [u8]) fails { Invalid } {
+        if !on { return Blobs.put(key, data)? }
+        let slash = key.find("/") ?? key.len()
+        let ask = Json.object().with("requestId", Json.str(random_hex(16) ?? bad("storage quota unavailable")?)).with("purpose", Json.str(if key.contains("/thumbs/") { "variant" } else { "upload" }))
+            .with("storageId", Json.str(key[0..slash].clone())).with("key", Json.str("storage/$key")).with("bytes", Json.int(data.len().to_i64()))
+        let r = read_ruling(ask_again("storage/reserve", ask, 2) ?? bad("storage quota unavailable")?, true)?
+        if !r.allowed { fail Invalid { message: QUOTA_DENIED } }
+        let id = Json.object().with("reservationId", Json.str(r.reservation))
+        let stored = try { Blobs.put(key, data)? }
+        if stored is .Err(_) {
+            // Unless the bytes are known not to be there, the reservation stays for the operator to look into.
+            if (try Blobs.size(key)) is .Ok(.None) { tell("storage/release", id) }
+            return stored?
+        }
+        tell("storage/settle", id.with("bytes", Json.int(data.len().to_i64())))
+    }
+    fn size(key: str) -> Option<u64> fails { Invalid } { Blobs.size(key)? }
+    fn read(key: str, at: u64, len: u64) -> Vec<u8> fails { Invalid } { Blobs.read(key, at, len)? }
+    fn remove(file: str) fails { Invalid } {
+        if !on { return Blobs.remove(file)? }
+        let n = Blobs.used(file)?
+        Blobs.remove(file)?
+        if n > 0 { tell("storage/credit", Json.object().with("eventId", Json.str("delete-$file")).with("storageId", Json.str(file)).with("key", Json.str("storage/$file/")).with("bytes", Json.int(n.to_i64()))) }
+    }
+    fn files() -> Vec<str> fails { Invalid } { Blobs.files()? }
+    fn used(file: str) -> u64 fails { Invalid } { Blobs.used(file)? }
+    fn own() -> bool { Blobs.own() }
+    fn marker() -> Option<str> fails { Invalid } { Blobs.marker()? }
+    fn mark(text: str) fails { Invalid } { Blobs.mark(text)? }
+}
+
+priv fn tell(path: str, body: Json) needs { Policy, Logs, std.sys.Clock } {
+    if (try ask_again(path, body, 3, 10000)) is .Err(_) { Logs.write("error", "PBVex could not report stored bytes", Json.object().with("report", Json.str(path))) }
+}

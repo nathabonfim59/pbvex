@@ -12,7 +12,21 @@ concurrency:
 permissions: {}
 
 jobs:
+  # Nothing is published unless the repository is public and its variable PUBLISH_CHANNEL allows the tag:
+  # "next" for prereleases such as v2.1.0-rc.1, "latest" for every version. See docs/releasing.md.
+  not-enabled:
+    if: ${{ !(!github.event.repository.private && (vars.PUBLISH_CHANNEL == 'latest' || (vars.PUBLISH_CHANNEL == 'next' && contains(github.ref_name, '-')))) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Explain
+        env:
+          CHANNEL: ${{ vars.PUBLISH_CHANNEL }}
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          echo "::warning::Nothing was published for $GITHUB_REF_NAME: PUBLISH_CHANNEL is '$CHANNEL', repository private: $PRIVATE. See docs/releasing.md."
+
   validate:
+    if: ${{ !github.event.repository.private && (vars.PUBLISH_CHANNEL == 'latest' || (vars.PUBLISH_CHANNEL == 'next' && contains(github.ref_name, '-'))) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -29,13 +43,8 @@ jobs:
           node-version: 24.17.0
           package-manager-cache: false
 
-      - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: backend/go.mod
-
       - name: Set up pnpm
-        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -45,36 +54,49 @@ jobs:
           ./scripts/validate-tag.sh
           node ./scripts/validate-npm-release.mjs "${GITHUB_REF_NAME#v}"
 
-      - name: Test packed packages
-        run: ./scripts/pack-smoke.sh
+  binaries:
+    needs: validate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/server-binaries.yaml
+    with:
+      all-platforms: true
 
-      - name: Install GoReleaser
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+  pack:
+    needs: binaries
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          distribution: goreleaser
-          version: v2.17.0
-          install-only: true
+          persist-credentials: false
 
-      - name: Stage bundled backend binaries
-        run: |
-          goreleaser build --clean
-          node scripts/stage-server-binaries.mjs
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.17.0
+          package-manager-cache: false
 
-      - name: Build packages
-        run: pnpm build
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download binaries
+        uses: ./.github/actions/download-server-binaries
+
+      # Refuses servers that let strangers in, whatever version they claim to be.
+      - name: Test who may administer the server
+        run: node conformance/live/admin.mjs "$PWD/bin/linux-x64/pbvex"
+
+      - name: Test packed packages
+        run: PBVEX_SERVER_BINARY=bin/linux-x64/pbvex ./scripts/pack-smoke.sh
 
       - name: Pack publishable tarballs
-        run: |
-          rm -rf dist/npm
-          mkdir -p dist/npm
-          pnpm --dir packages/protocol pack --pack-destination ../../dist/npm
-          pnpm --dir packages/server pack --pack-destination ../../dist/npm
-          pnpm --dir packages/pbvex pack --pack-destination ../../dist/npm
-          pnpm --dir packages/client pack --pack-destination ../../dist/npm
-          pnpm --dir packages/react pack --pack-destination ../../dist/npm
-          pnpm --dir packages/svelte pack --pack-destination ../../dist/npm
-          cd dist/npm
-          sha256sum ./*.tgz > SHA256SUMS
+        run: ./scripts/pack-npm.sh
 
       - name: Upload npm tarballs
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -85,7 +107,8 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: validate
+    if: ${{ !github.event.repository.private && (vars.PUBLISH_CHANNEL == 'latest' || (vars.PUBLISH_CHANNEL == 'next' && contains(github.ref_name, '-'))) }}
+    needs: pack
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -120,7 +143,7 @@ jobs:
       - name: Publish protocol
         run: npm publish "dist/npm/pbvex-protocol-${GITHUB_REF_NAME#v}.tgz" --access public --tag "$NPM_TAG"
 
-      - name: Publish bundled backend server
+      - name: Publish bundled server
         run: npm publish "dist/npm/pbvex-server-${GITHUB_REF_NAME#v}.tgz" --access public --tag "$NPM_TAG"
 
       - name: Publish authoring SDK and CLI

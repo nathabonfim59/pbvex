@@ -1,5 +1,8 @@
 # ADR 002: PBVex Schema Migration Modes
 
+> Written for the server up to 0.7.1, which was a Go program built on PocketBase.
+> The protocol and the decision still hold; see [Upgrading](../../site/docs/upgrading.md).
+
 ## Status
 
 Accepted in part. Transactional PBVex migrations are implemented and shipped.

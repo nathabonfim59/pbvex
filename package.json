@@ -1,15 +1,15 @@
 {
-  "name": "pbvex",
+  "name": "pbvex-workspace",
   "private": true,
-  "version": "0.7.1",
-  "description": "Convex-like experience on top of PocketBase",
+  "license": "MIT",
+  "version": "2.0.0",
+  "description": "Convex-like experience on a self-contained server",
   "scripts": {
     "build": "turbo run build",
     "test": "turbo run test",
     "lint": "turbo run lint",
     "clean": "rm -rf packages/*/dist",
-    "backend:build": "cd backend && go build ./cmd/pbvex",
-    "backend:serve": "cd backend && go run ./cmd/pbvex serve",
+    "backend:build": "./scripts/build-server.sh",
     "server:stage:local": "node scripts/stage-local-server-binary.mjs",
     "server:stage:release": "node scripts/stage-server-binaries.mjs",
     "protocol:build": "pnpm --filter @pbvex/protocol build",
@@ -17,24 +17,18 @@
     "protocol:examples": "pnpm --filter @pbvex/protocol test:examples",
     "pack:smoke": "./scripts/pack-smoke.sh",
     "docs:api": "pnpm run build && node scripts/docs-api.mjs",
-    "docs:dev": "vitepress dev docs",
-    "docs:build": "vitepress build docs",
-    "docs:links": "node docs/scripts/validate-links.mjs",
-    "docs:check": "pnpm run build && node scripts/docs-check.mjs",
-    "docs:verify": "pnpm docs:check && pnpm docs:links && pnpm docs:build"
+    "docs:check": "pnpm run build && node scripts/docs-api.mjs --check"
   },
   "devDependencies": {
     "turbo": "^2.10.12",
     "typedoc": "0.28.20",
     "typedoc-plugin-markdown": "4.13.0",
-    "typedoc-vitepress-theme": "1.1.4",
     "typescript": "^6.0.3",
-    "vite": "^8.3.1",
-    "vitepress": "1.6.4"
+    "vite": "^8.3.1"
   },
   "engines": {
     "node": ">=18.0.0",
-    "pnpm": ">=8.0.0"
+    "pnpm": ">=11.0.0"
   },
-  "packageManager": "pnpm@8.15.0"
+  "packageManager": "pnpm@11.27.1"
 }

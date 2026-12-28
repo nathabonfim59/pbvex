@@ -1,36 +1,32 @@
 ---
 name: pbvex-react
-description: Build, review, or test React integrations using @pbvex/react, including PBVexProvider, typed query/mutation/action hooks, realtime lifecycle, error handling, and mock-client tests. Use for React components that consume PBVex.
+description: Use PBVex in React 18 or 19 with @pbvex/react. Covers PBVexProvider, useQuery, useQueryResult, useMutation, useAction, waiting for arguments, errors, sign-in and tests.
 ---
 
-# PBVex React
+# PBVex in React
 
-Install `@pbvex/react` and its `@pbvex/client` peer separately. Create one client for the application owner and provide it near the root:
+[React](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/react.md) has a complete example, also with Vite.
 
 ```tsx
-import { Client } from '@pbvex/client';
-import { PBVexProvider } from '@pbvex/react';
+const client = new Client(import.meta.env.VITE_PBVEX_URL ?? location.origin);
 
-const client = new Client('http://localhost:8090');
-export function Root({ children }: { children: React.ReactNode }) {
-  return <PBVexProvider client={client}>{children}</PBVexProvider>;
+function Messages({ channel }: { channel: string }) {
+  const messages = useQuery(api.messages.list, { channel });
+  if (messages === undefined) return <p>Loading…</p>;
+  return <ul>{messages.map((message, i) => <li key={i}>{message}</li>)}</ul>;
 }
 ```
 
-Use generated public `api` references with `useQuery`, `useQueryResult`, `useMutation`, and `useAction`. `useQuery` returns `undefined` while loading and throws query errors to an error boundary; use `useQueryResult` for explicit `{ data, error, isLoading }` rendering. Pass `'skip'` to disable a conditional query. Canonically equal inline arguments do not resubscribe, so do not add `useMemo` solely for PBVex. `useSubscription` is a compatibility alias for `useQuery`.
+Make the client once, outside of components, and put `<PBVexProvider client={client}>` around the app.
 
-`useMutation` and `useAction` return stable typed async callables. `usePBVexClient` exposes the provider client and throws outside the provider. The provider does not close a client: the owning application/test must close it.
+- `useQuery` gives `undefined` while it loads, and then always the present result. `null` is a result.
+- It throws errors, for an error boundary. Use `useQueryResult` for `{ data, error, isLoading }` instead.
+- To wait for arguments, pass `'skip'` instead of them. Don't call the hook in a condition.
+- Objects as arguments need no `useMemo`: the hook compares their content.
+- `useMutation` and `useAction` give a function that returns a promise. Handle its errors. There is nothing to refresh afterwards: queries that changed update by themselves.
+- Don't copy results into `useState` or another cache, and don't fetch in `useEffect`.
+- `usePBVexClient()` gives the client, for example to sign in: skill `pbvex-auth`.
+- Rendering on a server gives the state while loading. The queries start in the browser.
+- The provider doesn't close the client. Do that where you made it, such as in a test.
 
-Server rendering receives the initial loading snapshot and does not open a subscription; hydrate live data on the client. PBVex has no built-in optimistic cache mutation layer, so model explicit local optimistic state only when needed. Use `pbvex-auth` for browser auth-store initialization and `pbvex-realtime` for transport behavior.
-
-## Test lifecycle, not implementation details
-
-Use Vitest, `renderHook`, a `PBVexProvider` wrapper, and a mock `RealtimeTransport` injected into `Client`. Assert loading/data/error, argument changes, stable mutation callable identity, and cleanup (including React StrictMode double subscriptions). Prefer generated references in app tests; synthetic typed refs are appropriate only for isolated SDK-hook tests.
-
-```bash
-pnpm exec turbo run test --filter=@pbvex/react
-sed -n '1,240p' docs/guides/react/testing.md
-rg -n "useQuery|PBVexProvider" packages/react/src
-```
-
-Do not call hooks conditionally or let a short-lived component silently own a shared client. Authorization remains server-side even when UI state hides controls.
+Import `api` from `#pbvex/_generated/api`, with the `#`. Hiding a button is no permission: functions check that.

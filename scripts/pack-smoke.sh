@@ -17,6 +17,8 @@ cd "$REPO_ROOT"
 
 node --test "$SCRIPT_DIR/pack-smoke-config.test.mjs"
 node "$SCRIPT_DIR/stage-local-server-binary.mjs"
+# From here on the packed server has to work by itself.
+unset PBVEX_SERVER_BINARY
 pnpm build
 pnpm --dir packages/protocol pack --pack-destination "$PACK_DIR"
 pnpm --dir packages/server pack --pack-destination "$PACK_DIR"
@@ -167,11 +169,44 @@ if (typeof reactSdk.useQuery !== 'function') throw new Error('React SDK import f
 if (typeof svelteSdk.createQuery !== 'function') throw new Error('Svelte SDK import failed');
 EOF
 
+# Functions have a configuration of their own, with the types of what they can use.
+mkdir "$CONSUMER_DIR/pbvex"
+cat > "$CONSUMER_DIR/pbvex/tsconfig.json" <<'EOF'
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "types": ["pbvex/globals"],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  }
+}
+EOF
+cat > "$CONSUMER_DIR/pbvex/globals.ts" <<'EOF'
+import { query } from 'pbvex/server';
+
+export const link = query({
+  args: {},
+  handler: async () => {
+    console.log(new TextEncoder().encode('a').length, new Response('ok').status);
+    return new URL(`/${crypto.randomUUID()}`, 'https://example.com').href;
+  },
+});
+// @ts-expect-error Functions have no fetch.
+void fetch;
+EOF
+
 cd "$CONSUMER_DIR"
 pnpm install --no-frozen-lockfile
 pnpm typecheck
+pnpm exec tsc -p pbvex
 pnpm smoke
 ./node_modules/.bin/pbvex --help >/dev/null
 ./node_modules/.bin/pbvex-server --help >/dev/null
+node "$SCRIPT_DIR/app-smoke.mjs" node_modules/pbvex/dist/cli/index.js node_modules/@pbvex/server/dist/cli.js \
+  "$(node -p "require('$REPO_ROOT/package.json').version")"
 
 echo "Packed package consumer smoke test passed."

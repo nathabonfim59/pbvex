@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
-import { createConsumerManifest } from './pack-smoke-config.mjs';
+import { createConsumerManifest, createConsumerWorkspace } from './pack-smoke-config.mjs';
 
 test('the CLI declares TypeScript as a runtime dependency', async () => {
   const packageJson = JSON.parse(
@@ -26,9 +26,10 @@ test('the candidate protocol tarball override survives package version bumps', (
   });
 
   assert.equal(manifest.dependencies['@pbvex/protocol'], `file:${protocol}`);
-  assert.deepEqual(manifest.pnpm.overrides, {
+  const { overrides } = createConsumerWorkspace({ protocol, server });
+  assert.deepEqual(overrides, {
     '@pbvex/protocol': `file:${protocol}`,
     '@pbvex/server': `file:${server}`,
   });
-  assert.equal(Object.keys(manifest.pnpm.overrides).some((key) => key.includes('@0.1.0')), false);
+  assert.equal(Object.keys(overrides).some((key) => key.includes('@0.1.0')), false);
 });

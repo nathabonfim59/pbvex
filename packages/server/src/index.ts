@@ -5,9 +5,8 @@ import { fileURLToPath } from 'node:url';
 
 export interface ServerBinaryManifestEntry {
   file: string;
-  goos: string;
-  goarch: string;
-  goarm?: string;
+  os: string;
+  arch: string;
   sha256: string;
   size: number;
 }
@@ -23,6 +22,9 @@ export interface ResolveServerBinaryOptions {
   env?: NodeJS.ProcessEnv;
 }
 
+/** Platforms that the server had while it was written in Go. */
+const LAST_GO_PLATFORMS = new Set(['linux-arm', 'linux-s390x', 'linux-ppc64', 'win32-arm64']);
+
 const packageRoot = fileURLToPath(new URL('..', import.meta.url));
 
 function executableAccessMode(platform: NodeJS.Platform): number {
@@ -33,7 +35,7 @@ export function readServerBinaryManifest(): ServerBinaryManifest {
   const manifestPath = path.join(packageRoot, 'bin', 'manifest.json');
   if (!existsSync(manifestPath)) {
     throw new Error(
-      `@pbvex/server is installed without bundled backend binaries. Reinstall PBVex or install @pbvex/server explicitly. Missing: ${manifestPath}`,
+      `@pbvex/server is installed without bundled server binaries. Reinstall PBVex or install @pbvex/server explicitly. Missing: ${manifestPath}`,
     );
   }
   const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as ServerBinaryManifest;
@@ -64,8 +66,10 @@ export function resolveServerBinary(options: ResolveServerBinaryOptions = {}): s
   if (!entry) {
     const supported = Object.keys(manifest.binaries).sort().join(', ');
     throw new Error(
-      `@pbvex/server does not include a backend for ${key}. Supported targets: ${supported || 'none'}. ` +
-        `Install a PBVex release binary and set PBVEX_SERVER_BINARY to its path.`,
+      `The PBVex server does not run on ${key}. It is available for: ${supported || 'none'}. ` +
+        `${LAST_GO_PLATFORMS.has(key) ? 'The last version for this platform is 0.7.1: npm install pbvex@0.7.1. ' : ''}` +
+        `You can still develop here against a server on another computer: use 'pbvex dev --no-backend' or ` +
+        `'pbvex deploy' with --url. If you have built the server yourself, set PBVEX_SERVER_BINARY to its path.`,
     );
   }
 
@@ -97,4 +101,24 @@ export function spawnServer(
   const { platform, arch, env, ...spawnOptions } = options;
   const binary = resolveServerBinary({ platform, arch, env });
   return spawn(binary, [...args], { ...spawnOptions, env: env ?? process.env });
+}
+
+/**
+ * Runs the server in the foreground until it ends, and returns its exit code. Asking this process to stop
+ * stops the server too, so a process manager never leaves it running alone.
+ */
+export async function runServer(args: readonly string[]): Promise<number> {
+  const child = spawnServer(args, { stdio: 'inherit' });
+  const forward = (signal: NodeJS.Signals) => child.kill(signal);
+  process.on('SIGINT', forward);
+  process.on('SIGTERM', forward);
+  try {
+    return await new Promise((resolve, reject) => {
+      child.once('error', (error) => reject(new Error(`Failed to start the PBVex server: ${error.message}`)));
+      child.once('exit', (code) => resolve(code ?? 1));
+    });
+  } finally {
+    process.off('SIGINT', forward);
+    process.off('SIGTERM', forward);
+  }
 }

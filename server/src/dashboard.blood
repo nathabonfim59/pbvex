@@ -1,0 +1,40 @@
+/// The administrators' dashboard at `/_/`, which is part of the program.
+namespace pbvex
+
+/// One file of the dashboard. Text is kept as it is, and anything else as base64.
+pub struct Asset { pub path: str, pub text: bool, pub data: str }
+
+/// Answers a request under `/_/` when the dashboard is off. The links in the server's own emails lead to `/_/`, so
+/// there is always a page for them: the app's own `_/index.html`, or else a small one that can do nothing more.
+pub fn account_file(a: Ask, public_dir: str) -> HttpOut needs { std.sys.Fs } {
+    if a.method != "GET" && a.method != "HEAD" { return json_page(405, record_error(405, "Method not allowed.", Json.object())) }
+    // The app's start page never stands in here, or every link in an email would lead to it.
+    let own = static_file(a, public_dir, false)
+    if own.status != 404 || a.path != "/_/" { return own }
+    HttpOut { status: 200, headers: [("Cache-Control", "no-cache"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"), ("Content-Security-Policy", ACCOUNT_POLICY), ("Content-Type", "text/html; charset=utf-8")], body: std.bytes.of_str(ACCOUNT_PAGE) }
+}
+
+/// Answers a request for `/_` or something under `/_/`. Only the dashboard's own files are there: the pages of
+/// the app never stand in for one that is missing.
+pub fn dashboard_file(a: Ask) -> HttpOut {
+    if a.method != "GET" && a.method != "HEAD" { return json_page(405, record_error(405, "Method not allowed.", Json.object())) }
+    if a.path == "/_" {
+        let out = empty_page(308)
+        out.add("Location", "/_/")
+        return out
+    }
+    let name = a.path[3..a.path.len()].clone()
+    if name == "" { name = "index.html" }
+    let hit: Option<Asset> = .None
+    for i in 0..DASHBOARD.len() { if DASHBOARD[i].0 == name { hit = .Some(Asset { path: name.clone(), text: DASHBOARD[i].1, data: DASHBOARD[i].2.clone() }) } }
+    let .Some(f) = hit else { return missing_page() }
+    let data: Vec<u8> = if f.text { std.bytes.of_str(f.data) } else { b64_decode(f.data) ?? [] }
+    let tag = "\"${sha256_hex(data)[0..32]}\""
+    let forever = name.starts_with("_app/immutable/")
+    let out = HttpOut { status: 200, headers: [("ETag", tag.clone()), ("Cache-Control", if forever { "public, max-age=31536000, immutable" } else { "no-cache" }), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"), ("Content-Security-Policy", "frame-ancestors 'none'")], body: [] }
+    let seen = a.header("if-none-match")
+    if seen != "" { if etag_in(seen, tag, true) { out.status = 304; return out } }
+    out.add("Content-Type", static_type(name))
+    out.body = data
+    out
+}

@@ -1,6 +1,6 @@
 # Contributing to PBVex
 
-PBVex is a pnpm TypeScript monorepo with a Go backend built on PocketBase.
+PBVex is a pnpm TypeScript monorepo with a server written in Blood.
 Changes should preserve the shared protocol contract across the authoring SDK,
 client SDKs, and backend.
 
@@ -11,12 +11,12 @@ Report security-sensitive issues using the private process in
 
 - Git.
 - Node.js 18 or newer. CI and trusted publishing use Node.js 24.17.
-- pnpm 8.15, as declared by the root `packageManager` field.
-- Go 1.25.6 or newer for backend and release validation.
-- A C compiler when running the Go race detector with `CGO_ENABLED=1`.
+- pnpm 11, in the version that the `packageManager` field of the root names. It needs
+  Node.js 22 or newer.
+- Blood 0.0.23, which `./scripts/blood-toolchain.sh DIR` installs, and Clang 16 or
+  newer. On Linux, also the development files of musl (`musl-dev`).
 
-GoReleaser and actionlint are only required when reproducing their release
-checks locally.
+actionlint is only required to check workflows locally.
 
 ## Repository layout
 
@@ -26,9 +26,14 @@ checks locally.
   CLI.
 - `packages/client`: browser-neutral client and realtime transport.
 - `packages/react` and `packages/svelte`: framework adapters.
-- `backend`: the PocketBase-based Go server and the single-binary entry point.
+- `server`: the server, and `vendor` the JavaScript engine in it.
+- `dashboard`: the administrators' page at `/_/`.
+- `conformance`: applications and tools to test a running server.
 - `scripts`: package, tag, release, and binary smoke validation.
-- `docs`: user, self-hosting, protocol, and release documentation.
+- `site`: the landing page and the documentation for users, in `site/docs/`. Like
+  `dashboard`, it is a package of its own, with its own lock file.
+- `skills`: instructions that teach coding assistants to use PBVex.
+- `docs`: the release guide and decision records, for contributors.
 
 ## Set up the workspace
 
@@ -42,26 +47,28 @@ pnpm build
 Run the backend during development with:
 
 ```bash
-cd backend
-go run ./cmd/pbvex serve --http 127.0.0.1:8090
+cd server
+blood run -- serve --http 127.0.0.1:8090
 ```
 
-The default data directory is `backend/pb_data` when the command is run from
-`backend`; it is ignored by Git.
+The default data directory is `pb_data` in the current directory; it is ignored by
+Git.
 
 ## Make changes
 
-- Keep protocol validation behavior aligned between TypeScript and Go.
+- Keep protocol validation behavior aligned between TypeScript and Blood.
 - Add focused tests for changed behavior and adversarial cases at trust
   boundaries.
 - Preserve deterministic artifact, hashing, and code-generation output.
 - Do not commit credentials, `pb_data`, `node_modules`, Turbo caches, or local
   build output that is not already tracked.
-- The SDK `dist` files already tracked by Git are release artifacts. Rebuild
-  them when their sources change and verify that the resulting diff is
-  intentional.
-- Update user, self-hosting, protocol, or release documentation when a public
-  contract changes.
+- Run `pnpm docs:api` and commit the result when an exported TypeScript declaration
+  or its comment changes. It writes `site/docs/reference/`.
+- Update the pages in `site/docs/` when something changes for users. They are the only
+  documentation for them; `docs/` is for contributors. `node site/test/docs.mjs dist/npm`
+  runs the commands and code on the pages with the packed packages in `dist/npm`.
+- Correct `skills/` too when something in them changes. They link to the pages instead of
+  repeating them.
 
 ## Verify TypeScript changes
 
@@ -75,39 +82,32 @@ pnpm pack:smoke
 git diff --check
 ```
 
-`pnpm pack:smoke` builds all five published packages, installs their tarballs
-in a clean consumer, checks their type surfaces, imports them at runtime, and
-invokes the packed CLI.
+`pnpm pack:smoke` builds the server and all six published packages, installs their
+tarballs in a clean consumer, checks their types, and creates, deploys, and uses an
+application with them.
 
-## Verify backend changes
-
-From `backend`:
+## Verify server changes
 
 ```bash
-test -z "$(gofmt -l .)"
-go vet ./...
-go test -count=1 ./...
-CGO_ENABLED=1 go test -race -count=1 ./...
-go build ./cmd/pbvex
+cd server
+blood check
+blood test src
+cd ..
+node scripts/blood-lint.mjs
+./scripts/build-server.sh linux-x64     # with the dashboard
+node scripts/app-smoke.mjs packages/pbvex/dist/cli/index.js bin/linux-x64/pbvex
+PBVEX_REPO=$PWD conformance/live/smoke.sh --binary $PWD/bin/linux-x64/pbvex
 ```
 
-The complete race suite can take several minutes. Do not replace it with only
-the package touched by a change when preparing a pull request.
+`blood-lint.mjs` fails only on findings that `scripts/blood-lint.json` does not list.
+Fix new ones; `--update` accepts them, and removes the ones that are gone.
 
 ## Verify release changes
 
-For changes to packaging, workflows, embedded assets, version handling, or the
-binary lifecycle, also run from the repository root:
-
-```bash
-goreleaser check
-./scripts/release-validate.sh
-VALIDATE_TAG_TEST=1 ./scripts/validate-tag.sh
-```
-
-Run actionlint against `.github/workflows` when workflow files change. See the
-[release guide](docs/releasing.md) for release gates, npm trusted publishing,
-and repository protections.
+Run actionlint against `.github/workflows` when workflow files change, and
+`VALIDATE_TAG_TEST=1 ./scripts/validate-tag.sh`. In a private repository, a pull
+request builds only for Linux x64 unless it has the label `all-platforms`. See the
+[release guide](docs/releasing.md).
 
 ## Pull requests
 

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import { mkdtemp, rm, mkdir, writeFile, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const cliPath = path.resolve(fileURLToPath(import.meta.url), '../../dist/cli/index.js');
@@ -77,7 +77,10 @@ describe('cli', () => {
     const help = execSync(`node ${cliPath} migrations --help`, { cwd: tempDir, encoding: 'utf8' });
     expect(help).toContain('create');
     expect(help).toContain('plan');
-    expect(help).toContain('pocketbase');
+    expect(help).not.toContain('pocketbase');
+    const removed = spawnSync('node', [cliPath, 'migrations', 'pocketbase', 'create', 'users'], { cwd: tempDir, encoding: 'utf8' });
+    expect(removed.status).toBe(1);
+    expect(removed.stderr).toContain('PocketBase migrations are not available');
     expect(() => execSync(`node ${cliPath} migrate create legacy`, { cwd: tempDir, stdio: 'pipe' })).toThrow();
 
     await writeFile(

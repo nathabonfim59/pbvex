@@ -1,0 +1,212 @@
+namespace pbvex
+
+/// HMAC with the keys, data and results of RFC 2202 for SHA-1 and of RFC 4231 for the others, in their order. The fifth of RFC 4231
+/// only gives the first 128 bits. Then the examples of NIST for the hashes: nothing, one block, two blocks and a million letters.
+priv const VECTORS: str = r###"
+const HMACS = [
+  ['SHA-1', '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', '4869205468657265', 'b617318655057264e28bc0b6fb378c8ef146be00'],
+  ['SHA-1', '4a656665', '7768617420646f2079612077616e7420666f72206e6f7468696e673f', 'effcdf6ae5eb2fa2d27416d5f184df9c259a7c79'],
+  ['SHA-1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd', '125d7342b9ac11cd91a39af48aa17b4f63f175d3'],
+  ['SHA-1', '0102030405060708090a0b0c0d0e0f10111213141516171819', 'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '4c9007f4026250c6bc8414f9bf50c86c2d7235da'],
+  ['SHA-1', '0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c', '546573742057697468205472756e636174696f6e', '4c1a03424b55e07fe7f27be1d58bb9324a9a5a04'],
+  ['SHA-1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374', 'aa4ae5e15272d00e95705637ce8a3b55ed402112'],
+  ['SHA-1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b657920616e64204c6172676572205468616e204f6e6520426c6f636b2d53697a652044617461', 'e8e99d0f45237d786d6bbaa7965c7808bbff1a91'],
+  ['SHA-256', '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', '4869205468657265', 'b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7'],
+  ['SHA-256', '4a656665', '7768617420646f2079612077616e7420666f72206e6f7468696e673f', '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843'],
+  ['SHA-256', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd', '773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe'],
+  ['SHA-256', '0102030405060708090a0b0c0d0e0f10111213141516171819', 'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b'],
+  ['SHA-256', '0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c', '546573742057697468205472756e636174696f6e', 'a3b6167473100ee06e0c796c2955552b'],
+  ['SHA-256', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374', '60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54'],
+  ['SHA-256', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '5468697320697320612074657374207573696e672061206c6172676572207468616e20626c6f636b2d73697a65206b657920616e642061206c6172676572207468616e20626c6f636b2d73697a6520646174612e20546865206b6579206e6565647320746f20626520686173686564206265666f7265206265696e6720757365642062792074686520484d414320616c676f726974686d2e', '9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2'],
+  ['SHA-384', '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', '4869205468657265', 'afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6'],
+  ['SHA-384', '4a656665', '7768617420646f2079612077616e7420666f72206e6f7468696e673f', 'af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649'],
+  ['SHA-384', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd', '88062608d3e6ad8a0aa2ace014c8a86f0aa635d947ac9febe83ef4e55966144b2a5ab39dc13814b94e3ab6e101a34f27'],
+  ['SHA-384', '0102030405060708090a0b0c0d0e0f10111213141516171819', 'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '3e8a69b7783c25851933ab6290af6ca77a9981480850009cc5577c6e1f573b4e6801dd23c4a7d679ccf8a386c674cffb'],
+  ['SHA-384', '0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c', '546573742057697468205472756e636174696f6e', '3abf34c3503b2a23a46efc619baef897'],
+  ['SHA-384', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374', '4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952'],
+  ['SHA-384', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '5468697320697320612074657374207573696e672061206c6172676572207468616e20626c6f636b2d73697a65206b657920616e642061206c6172676572207468616e20626c6f636b2d73697a6520646174612e20546865206b6579206e6565647320746f20626520686173686564206265666f7265206265696e6720757365642062792074686520484d414320616c676f726974686d2e', '6617178e941f020d351e2f254e8fd32c602420feb0b8fb9adccebb82461e99c5a678cc31e799176d3860e6110c46523e'],
+  ['SHA-512', '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', '4869205468657265', '87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854'],
+  ['SHA-512', '4a656665', '7768617420646f2079612077616e7420666f72206e6f7468696e673f', '164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737'],
+  ['SHA-512', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd', 'fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb'],
+  ['SHA-512', '0102030405060708090a0b0c0d0e0f10111213141516171819', 'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', 'b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd'],
+  ['SHA-512', '0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c', '546573742057697468205472756e636174696f6e', '415fad6271580a531d4179bc891d87a6'],
+  ['SHA-512', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374', '80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598'],
+  ['SHA-512', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '5468697320697320612074657374207573696e672061206c6172676572207468616e20626c6f636b2d73697a65206b657920616e642061206c6172676572207468616e20626c6f636b2d73697a6520646174612e20546865206b6579206e6565647320746f20626520686173686564206265666f7265206265696e6720757365642062792074686520484d414320616c676f726974686d2e', 'e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58'],
+];
+const DIGESTS = [
+  ['SHA-1', '', 'da39a3ee5e6b4b0d3255bfef95601890afd80709'],
+  ['SHA-256', '', 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'],
+  ['SHA-384', '', '38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b'],
+  ['SHA-512', '', 'cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e'],
+  ['SHA-1', 'abc', 'a9993e364706816aba3e25717850c26c9cd0d89d'],
+  ['SHA-256', 'abc', 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'],
+  ['SHA-384', 'abc', 'cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7'],
+  ['SHA-512', 'abc', 'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f'],
+  ['SHA-1', 'abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq', '84983e441c3bd26ebaae4aa1f95129e5e54670f1'],
+  ['SHA-256', 'abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq', '248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1'],
+  ['SHA-384', 'abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq', '3391fdddfc8dc7393707a65b1b4709397cf8b1d162af05abfe8f450de5f36bc6b0455a8520bc4e6f5fe95b1fe3c8452b'],
+  ['SHA-512', 'abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq', '204a8fc6dda82f0a0ced7beb8e08a41657c16ef468b228a8279be331a703c33596fd15c13b1b07f9aa1d3bea57789ca031ad85c7a71dd70354ec631238ca3445'],
+  ['SHA-1', 'abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu', 'a49b2446a02c645bf419f995b67091253a04a259'],
+  ['SHA-256', 'abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu', 'cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1'],
+  ['SHA-384', 'abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu', '09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039'],
+  ['SHA-512', 'abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu', '8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909'],
+  ['SHA-1', 'a'.repeat(1000000), '34aa973cd4c4daa4f61eeb2bdbad27316534016f'],
+  ['SHA-256', 'a'.repeat(1000000), 'cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0'],
+  ['SHA-384', 'a'.repeat(1000000), '9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985'],
+  ['SHA-512', 'a'.repeat(1000000), 'e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b'],
+];
+"###
+
+priv const CRYPTO_BUNDLE: str = r###"
+const R = globalThis.__pbvex.registerFunction, D = (name, type) => ({ name, type }), S = crypto.subtle;
+const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+const unhex = (s) => Uint8Array.from(s.match(/../g) ?? [], (x) => parseInt(x, 16));
+const text = (s) => new TextEncoder().encode(s);
+const hmac = (hash) => ({ name: 'HMAC', hash });
+R(D('vectors', 'query'), async () => {
+  const bad = [];
+  let n = 0;
+  for (const [hash, key, data, sum] of HMACS) {
+    n++;
+    const k = await S.importKey('raw', unhex(key), hmac(hash), false, ['sign', 'verify']);
+    const got = await S.sign('HMAC', k, unhex(data));
+    if (!hex(got).startsWith(sum)) bad.push('sign ' + n);
+    if (await S.verify('HMAC', k, got, unhex(data)) !== true) bad.push('verify ' + n);
+    // A signature that was cut off isn't one, and neither is one with a single other bit.
+    if (await S.verify('HMAC', k, got.slice(0, 16), unhex(data)) !== false) bad.push('short ' + n);
+    for (const at of [0, got.byteLength - 1]) {
+      const other = new Uint8Array(got.slice(0));
+      other[at] ^= 1;
+      if (await S.verify('HMAC', k, other, unhex(data)) !== false) bad.push('changed ' + n);
+    }
+  }
+  for (const [hash, data, sum] of DIGESTS) { n++; if (hex(await S.digest(hash, text(data))) !== sum) bad.push('digest ' + n); }
+  return bad.length ? bad : n;
+});
+// The examples that GitHub and Slack print in their documentation.
+R(D('services', 'query'), async () => {
+  const by = async (secret, data, sum) => S.verify('HMAC', await S.importKey('raw', text(secret), hmac('SHA-256'), false, ['verify']), unhex(sum), text(data));
+  return [
+    await by("It's a Secret to Everybody", 'Hello, World!', '757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17'),
+    await by('8f742231b10e8888abcd99yyyzzz85a5', 'v0:1531420618:token=xyzz0WbapA4vBCDEFasx0q6G&team_id=T1DC2JH3J&team_domain=testteamnow&channel_id=G8PSS9T3V&channel_name=foobar&user_id=U2CERLKJA&user_name=roadrunner&command=%2Fwebhook-collect&text=&response_url=https%3A%2F%2Fhooks.slack.com%2Fcommands%2FT1DC2JH3J%2F397700885554%2F96rGlfmibIGlgcZRskXaIFfN&trigger_id=398738663015.47445629121.803a0bc887a14d10d2c447fce8b6703c', 'a2114d57b48eac39b9ad189dd8316235a7b4a8d21a10bd27519666489c69b503'),
+  ];
+});
+R(D('refusals', 'query'), async () => {
+  const key = text('key'), data = text('data'), both = ['sign', 'verify'];
+  const k = await S.importKey('raw', key, hmac('SHA-256'), false, both);
+  const signs = await S.importKey('raw', key, hmac('SHA-256'), false, ['sign']);
+  const verifies = await S.importKey('raw', key, hmac('SHA-256'), false, ['verify']);
+  const cases = [
+    ['NotSupportedError', () => S.digest('MD5', data)],
+    ['NotSupportedError', () => S.digest('SHA-224', data)],
+    ['NotSupportedError', () => S.digest('HMAC', data)],
+    ['NotSupportedError', () => S.digest('__proto__', data)],
+    ['NotSupportedError', () => S.digest(null, data)],
+    ['TypeError', () => S.digest({}, data)],
+    ['TypeError', () => S.digest('SHA-256')],
+    ['TypeError', () => S.digest('SHA-256', 'data')],
+    ['TypeError', () => S.digest('SHA-256', [1, 2])],
+    ['TypeError', () => S.digest('SHA-256', null)],
+    ['OperationError', () => S.digest('SHA-256', new Uint8Array(4194305))],
+    ['NotSupportedError', () => S.importKey('raw', key, { name: 'AES-GCM' }, false, both)],
+    ['NotSupportedError', () => S.importKey('raw', key, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, both)],
+    ['NotSupportedError', () => S.importKey('raw', key, hmac('MD5'), false, both)],
+    ['NotSupportedError', () => S.importKey('jwk', { kty: 'oct', k: 'a2V5' }, hmac('SHA-256'), false, both)],
+    ['NotSupportedError', () => S.importKey('pkcs8', key, hmac('SHA-256'), false, both)],
+    ['TypeError', () => S.importKey('Raw', key, hmac('SHA-256'), false, both)],
+    ['TypeError', () => S.importKey('raw', key, 'HMAC', false, both)],
+    ['TypeError', () => S.importKey('raw', 'key', hmac('SHA-256'), false, both)],
+    ['TypeError', () => S.importKey('raw', key, hmac('SHA-256'), false)],
+    ['TypeError', () => S.importKey('raw', key, hmac('SHA-256'), false, 'sign')],
+    ['TypeError', () => S.importKey('raw', key, hmac('SHA-256'), false, ['fly'])],
+    ['SyntaxError', () => S.importKey('raw', key, hmac('SHA-256'), false, [])],
+    ['SyntaxError', () => S.importKey('raw', key, hmac('SHA-256'), false, ['sign', 'encrypt'])],
+    ['DataError', () => S.importKey('raw', text(''), hmac('SHA-256'), false, both)],
+    ['DataError', () => S.importKey('raw', key, { ...hmac('SHA-256'), length: 25 }, false, both)],
+    ['DataError', () => S.importKey('raw', key, { ...hmac('SHA-256'), length: 16 }, false, both)],
+    ['TypeError', () => S.importKey('raw', key, { ...hmac('SHA-256'), length: -1 }, false, both)],
+    ['InvalidAccessError', () => S.sign('HMAC', verifies, data)],
+    ['InvalidAccessError', () => S.verify('HMAC', signs, data, data)],
+    ['NotSupportedError', () => S.sign('ECDSA', k, data)],
+    ['TypeError', () => S.sign('HMAC', {}, data)],
+    ['TypeError', () => S.sign('HMAC', Object.create(CryptoKey.prototype), data)],
+    ['TypeError', () => S.sign('HMAC', k)],
+    ['TypeError', () => S.verify('HMAC', k, 'abc', data)],
+    ['NotSupportedError', () => S.generateKey(hmac('SHA-256'), false, both)],
+    ['NotSupportedError', () => S.exportKey('raw', k)],
+    ['NotSupportedError', () => S.encrypt('AES-GCM', k, data)],
+    ['TypeError', async () => new CryptoKey()],
+    ['TypeError', async () => new SubtleCrypto()],
+  ];
+  const bad = [];
+  for (const [i, [want, f]] of cases.entries()) {
+    let got = 'nothing';
+    try { const p = f(); if (!(p instanceof Promise)) got = 'no promise'; else await p; } catch (e) { got = e.name; if (!(e instanceof Error) || (want !== 'TypeError') !== (e instanceof DOMException)) got += ' of another kind'; }
+    if (got !== want) bad.push(i + ': ' + got + ' instead of ' + want);
+  }
+  return bad;
+});
+R(D('details', 'query'), async () => {
+  const bad = [], is = (what, ok) => { if (!ok) bad.push(what); };
+  const sum = async (key, data = text('data')) => hex(await S.sign('HMAC', key, data));
+  const raw = text('key');
+  const k = await S.importKey('raw', raw, { name: 'hmac', hash: { name: 'sha-256' } }, true, ['verify', 'sign', 'sign']);
+  const right = await sum(k);
+  is('known sum', right === '5031fe3d989c6d1537a013fa6e739da23463fdaec3b70137d828e36ace221bd0');
+  raw.fill(0);
+  is('the key is copied', await sum(k) === right);
+  is('what a key says', k.type === 'secret' && k.extractable === true && JSON.stringify([k.algorithm, k.usages]) === '[{"name":"HMAC","length":24,"hash":{"name":"SHA-256"}},["sign","verify"]]');
+  const shown = await S.importKey('raw', text('key'), hmac('SHA-256'), false, ['verify']);
+  shown.usages.push('sign');
+  shown.algorithm.hash.name = 'SHA-1';
+  is('usages cannot be added', await S.sign('HMAC', shown, raw).then(() => false, (e) => e.name === 'InvalidAccessError'));
+  is('the hash cannot be changed', await S.verify('HMAC', shown, unhex(right), text('data')));
+  is('tags', String(k) === '[object CryptoKey]' && String(S) === '[object SubtleCrypto]' && k instanceof CryptoKey);
+  const all = text('..data..'), out = await S.digest({ name: 'Sha-256' }, all.subarray(2, 6));
+  is('a part of a buffer', hex(out) === hex(await S.digest('SHA-256', text('data'))) && hex(out) === hex(await S.digest('SHA-256', new DataView(all.buffer, 2, 4))));
+  is('a buffer comes back', out instanceof ArrayBuffer && out.byteLength === 32);
+  is('wide elements', hex(await S.digest('SHA-1', new Uint16Array(all.buffer))) === hex(await S.digest('SHA-1', all.buffer)));
+  const late = text('data'), begun = S.digest('SHA-256', late);
+  late.fill(0);
+  is('data is read at once', hex(await begun) === hex(out));
+  const bits = (length, bytes) => S.importKey('raw', unhex(bytes), { ...hmac('SHA-256'), length }, false, ['sign']);
+  is('a key of 12 bits', await sum(await bits(12, 'abcd')) === await sum(await bits(16, 'abc0')));
+  const e = await S.digest('MD5', all).catch((x) => x);
+  is('the code of an error', e.code === 9 && e.name === 'NotSupportedError' && e.message.includes('MD5') && new DOMException('m').name === 'Error' && new DOMException('m', 'x').code === 0);
+  is('nobody else can replace it', (() => { try { crypto.subtle = 1; } catch {} return crypto.subtle === S; })());
+  is('4 MiB', (await S.digest('SHA-512', new Uint8Array(4194304))).byteLength === 64);
+  const T = (...a) => new TextDecoder(...a), throws = (f, name) => { try { f(); return false; } catch (x) { return x.name === name; } };
+  is('text there and back', T().decode(text('zß水🌍\0')) === 'zß水🌍\0');
+  is('half a letter: ' + hex(text('\ud800')), hex(text('\ud800')) === 'efbfbd');
+  is('no text: ' + text().length, text().length === 0);
+  is('a mark at the start', T().decode(unhex('efbbbf61')) === 'a' && T('utf-8', { ignoreBOM: true }).decode(unhex('efbbbf61')) === '\ufeffa');
+  is('broken text', T().decode(unhex('61ff62')) === 'a\ufffdb' && throws(() => T('utf-8', { fatal: true }).decode(unhex('61ff62')), 'TypeError'));
+  is('unknown encodings', throws(() => T('nonsense'), 'RangeError') && T(' UTF8 ').encoding === 'utf-8');
+  const d = T(), room = new Uint8Array(4), did = new TextEncoder().encodeInto('aß水', room);
+  is('text in parts', d.decode(unhex('e6b0'), { stream: true }) + d.decode(unhex('b4')) === '水' && did.read === 2 && did.written === 3);
+  return bad;
+});
+R(D('endless', 'query'), async () => { const data = new Uint8Array(4194304); for (;;) await S.digest('SHA-512', data); });
+R(D('raw', 'httpAction'), async (ctx, r) => new Response(await r.arrayBuffer(), { headers: { 'x-a': r.headers.get('X-Signature') } }));
+"###
+
+test "crypto.subtle gives the results of the standards, refuses what it lacks and reads bodies as they came" {
+    provide { http.Client.Host } { provide { sql.sqlite.Memory, SiteWith(Settings {}), NoSignals, LocalBlobs("/tmp/none"), FixedVars(Map.new()), NoMail, OpenGate, NoLogs, NoEngines } {
+        create_system_tables()?
+        let functions: Vec<Function> = [test_function("vectors", "query"), test_function("services", "query"), test_function("refusals", "query"), test_function("details", "query"), test_function("endless", "query"), test_function("raw", "httpAction")]
+        let limits = Limits { upload_bytes: 1000000, args_bytes: 1000, return_bytes: 100000, timeout_ms: 5000 }
+        let d = Deployment { id: "d1", hash: "h", manifest: Manifest { id: "d1", functions, limits, schema: Json.object(), mounts: [], emails: [], crons: [], migrations: [], json: Json.object() }, program: load_bundle("$VECTORS$CRYPTO_BUNDLE")? }
+        let keys = load_keys()?
+        let me = Caller {}
+        assert called(d, keys, "vectors", "{}", me) == "48"
+        assert called(d, keys, "services", "{}", me) == "[true,true]"
+        assert called(d, keys, "refusals", "{}", me) == "[]"
+        assert called(d, keys, "details", "{}", me) == "[]"
+        assert called(d, keys, "endless", "{}", me).starts_with("timeout")
+        let every: Vec<u8> = []
+        for i in 0..256 { every.push(i.to_u8()) }
+        let r = call_http(d, keys, "raw", HttpIn { method: "POST", url: "http://localhost/api/pbvex/x", headers: [("X-Signature", "t=1, v1=aB+/=;  \"é\"")], body: every.clone() }, me) catch { e => { assert e.text() == ""; return } }
+        assert r.body == every
+        assert r.headers[0].1 == "t=1, v1=aB+/=;  \"é\""
+    } }
+}

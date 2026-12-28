@@ -1,0 +1,59 @@
+/// Programs that are loaded once and called many times, each time on a copy of the loaded state.
+namespace ps
+
+/// A program whose top level has run. Calls don't see each other's changes.
+pub struct ps.Prepared {
+    priv vm: Vm
+    /// The function that the program ended with.
+    priv entry: Slot
+}
+
+/// Runs the top level of `compiled`, whose last expression has to be a function without parameters.
+pub fn ps.prepare(spec: ps.RunSpec, compiled: ps.Compiled) -> Result<ps.Prepared, ps.RunError> needs { ps.Host, ps.Secrets, std.sys.Clock } {
+    provide { ps.NoOs, ps.NoCodeStore } {
+        let lim = api_vm_limits_from_ps(spec.limits)
+        let vm = vm_new(lim, diag_translate_default())
+        vm.use_blood_host = true
+        vm_init_builtins(mut vm)
+        for g in spec.globals { api_install_global_item(mut vm, g.clone()) }
+        if !vm.has_exception && !vm.has_fatal {
+            compiled_load_script_into_vm(mut vm, compiled.clone())
+            vm_run_program(mut vm)
+        }
+        let entry = vm.program_result
+        if vm.has_exception || vm.has_fatal || vm.program_rejected || !vm.program_done || !val_is_obj(entry) || !ops_is_callable(vm, entry) {
+            return match api_finish_outcome(mut vm, lim).result {
+                .Failed { error } => .Err(error.clone()),
+                .Done { .. } => .Err(ps.RunError { kind: "InvalidCompiled", message: "The program has to end with a function.", line: 0, column: 0, located: false, suggestions: [] }),
+            }
+        }
+        vm.session_exports = entry
+        // What is left of loading would be copied by every call.
+        let _ = rt_gc_vm(mut vm)
+        .Ok(ps.Prepared { vm, entry })
+    }
+}
+
+/// Calls the function on a copy of the loaded state, and waits for the promise that it returns.
+pub fn ps.Prepared.call(p: ps.Prepared, timeout_ms: u64) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Clock } {
+    provide { ps.NoOs, ps.NoCodeStore } {
+        let vm = p.vm.clone()
+        rt_reset_call_budget(mut vm)
+        vm.last_limit_steps = 0
+        vm.rng_state = vm.rng_state ^ (vm_mono_ns() * 2 + 1)
+        vm.limits.has_timeout_ms = true
+        vm.limits.timeout_ms = timeout_ms
+        vm.logs.clear()
+        vm.program_result = SLOT_UNDEF
+        let given = vm_call(mut vm, p.entry, SLOT_UNDEF, [])
+        if !vm.has_fatal && !vm.has_exception { prom_drain_jobs(mut vm) }
+        if given is .Some(back) {
+            let state = rt_promise_status(vm, back)
+            vm.program_result = if state == RT_PROM_NONE { back } else { rt_promise_value(vm, back) }
+            vm.program_rejected = state == RT_PROM_REJECTED
+            vm.program_done = state != RT_PROM_PENDING
+        }
+        let lim = vm_limits_copy(vm.limits)
+        api_finish_outcome(mut vm, lim)
+    }
+}

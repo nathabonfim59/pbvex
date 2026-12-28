@@ -1,0 +1,110 @@
+/// Who uses a bucket, so that servers don't delete each other's files.
+///
+/// A list of what is in a bucket says nothing about whose it is. So a server deletes only files whose
+/// deletion its own database records, never those that its database merely doesn't know: they may belong to
+/// another server, or be newer than the copy of the data directory that this server runs on. Bytes that an
+/// interrupted upload leaves behind stay in the bucket, and the server says how many there are.
+///
+/// The bucket also carries a marker with the id of the data directory and of the process that uses it.
+/// Another directory's marker means that the files aren't ours to delete. Another process with our id means
+/// that a second server runs on a copy of our data, so files that one deletes the other may still need.
+/// A restored backup has the id of the original, and takes over when it starts.
+///
+/// A server that starts can't tell whether the last user of the bucket still runs, but each looks at the marker
+/// every `LOOK_MS`. So the new one deletes nothing until the other had time to see its marker and to answer.
+///
+/// Several servers can use one database, and so one bucket. The database therefore lists the runs of all of
+/// them, and a marker of any of these is our own. A copy of the database lacks the runs that began after it was
+/// made, and so notices the original, and the original notices the copy.
+namespace pbvex
+
+/// How often a server looks at the marker.
+pub const LOOK_MS: i64 = 60000
+
+priv const COPY: str = "copy"
+priv const OTHER: str = "other"
+
+priv struct Owner { server: str, run: str }
+
+priv fn Owner.text(o: Owner) -> str { Json.object().with("server", Json.str(o.server)).with("run", Json.str(o.run)).encode() }
+
+priv const RUN: str = "storage_run/"
+/// How many runs are remembered. The marker always has one of the latest.
+priv const KEEP_RUNS: u64 = 100
+
+priv fn storage_id() -> str needs { sql.Db } fails { sql.Error, Invalid } { get_state("storage_server")? ?? bad("the storage has no id")? }
+
+/// Lists a new run in the database, and gives the marker for it.
+priv fn new_run() -> Owner needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, Invalid } {
+    let run = random_hex(16)?
+    set_state("$RUN$run", stamp(now_ms()))?
+    write_sql("DELETE FROM pbvex_state WHERE key LIKE '$RUN%' AND key NOT IN (SELECT key FROM pbvex_state WHERE key LIKE '$RUN%' ORDER BY value DESC, key LIMIT $KEEP_RUNS)", [])?
+    Owner { server: storage_id()?, run }
+}
+
+priv fn bucket_owner() -> Option<Owner> needs { Blobs } fails { Invalid } {
+    let text = Blobs.marker()? ?? return .None
+    let j = Json.parse(text) ?? Json.object()
+    // A marker that can't be read is nobody's we know.
+    .Some(Owner { server: j.text("server") ?? "", run: j.text("run") ?? "" })
+}
+
+/// Notes why files stay, and says so when it is news.
+priv fn hold(why: str) needs { sql.Db, Logs } fails { sql.Error } {
+    if (get_state("storage_hold")? ?? "") == why { return }
+    set_state("storage_hold", why)?
+    if why == OTHER { Logs.write("error", "PBVex deletes nothing from its bucket, because the bucket belongs to a server with another data directory. Give each server its own bucket. If the other server is gone for good, delete the object $MARKER_KEY", Json.object()) }
+    if why == COPY { Logs.write("error", "PBVex deletes nothing from its bucket, because another server uses it with a copy of the same data directory. Give the copy its own bucket, and restart this server", Json.object()) }
+}
+
+/// Gives the data directory its id, and takes the bucket unless another directory has it. Run once, at the start.
+/// `look_ms` is how often servers look at the marker.
+pub fn open_storage(look_ms: i64) needs { sql.Db, Blobs, Logs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    // Of servers that start together, one gives the id.
+    write_sql("INSERT INTO pbvex_state (key, value) VALUES ('storage_server', ?1) ON CONFLICT (key) DO NOTHING", [sql.text(random_hex(16)?)])?
+    set_state("storage_hold", "")?
+    set_state("storage_counted", "")?
+    set_state("storage_wait", "")?
+    if Blobs.own() { return }
+    take_bucket(look_ms) catch {
+        Invalid { message } => Logs.write("error", "PBVex could not look at its bucket", Json.object().with("error", Json.str(message))),
+        _ => ?
+    }
+}
+
+priv fn take_bucket(look_ms: i64) needs { sql.Db, Blobs, Logs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, Invalid } {
+    let me = new_run()?
+    let found = bucket_owner()?
+    if found is .Some(o) {
+        if o.server != me.server { return hold(OTHER)? }
+        set_state("storage_wait", std.text.show(now_ms() + look_ms * 5 / 2))?
+    }
+    Blobs.mark(me.text())?
+}
+
+/// Whether this server may delete files from where they are stored.
+pub fn may_delete() -> bool needs { sql.Db, Blobs, Logs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, Invalid } {
+    if Blobs.own() { return true }
+    if bucket_owner()? is .Some(o) {
+        if o.server != storage_id()? { hold(OTHER)?; return false }
+        if get_state("$RUN${o.run}")? is .None {
+            // Leaves a mark that the copy can't know, so that it learns of us too.
+            Blobs.mark(new_run()?.text())?
+            hold(COPY)?
+            return false
+        }
+    } else { Blobs.mark(new_run()?.text())? }
+    // Once there was a copy, only a restart can tell that it is gone.
+    if (get_state("storage_hold")? ?? "") == COPY { return false }
+    hold("")?
+    now_ms() >= (std.num.parse_i64(get_state("storage_wait")? ?? "") ?? 0)
+}
+
+/// Says once in the life of a server how many stored files its database doesn't know.
+priv fn count_unknown() needs { sql.Db, Blobs, Logs } fails { sql.Error, Invalid } {
+    if (get_state("storage_counted")? ?? "") != "" { return }
+    let n: i64 = 0
+    for id in Blobs.files()? { if !owned(id)? { n += 1 } }
+    set_state("storage_counted", "yes")?
+    if n > 0 { Logs.write("warn", "PBVex found stored files that its database doesn't know, and leaves them there", Json.object().with("files", Json.int(n))) }
+}
