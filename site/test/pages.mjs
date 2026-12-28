@@ -13,6 +13,8 @@ const read = (f) => readFileSync(join(BUILD, f), 'utf8');
 const html = files.filter((f) => f.endsWith('.html')).sort();
 const addressOf = (f) => `/${f.replace(/index\.html$/, '')}`;
 const failures = [];
+/** The directory of the site at its address, such as /pbvex/. Only 404.html names it. */
+const directory = new URL(/<loc>([^<]+)<\/loc>/.exec(read('sitemap.xml'))[1]).pathname;
 const check = (what, f) => { try { f(); } catch (e) { failures.push(`${what}: ${e.message}`); } };
 const decode = (s) => s.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
 
@@ -40,7 +42,9 @@ for (const f of html) {
     if (/^[a-z]+:/.test(to)) { outside.add(to); check(f, () => assert.match(to, /^https:/)); continue; }
     links++;
     const url = new URL(to, `http://x${addressOf(f)}`);
-    const path = decodeURIComponent(url.pathname).slice(1);
+    const whole = f === '404.html' && !to.startsWith('#');
+    if (whole) check(f, () => assert.ok(url.pathname.startsWith(directory), `outside of the site: ${to}`));
+    const path = decodeURIComponent(url.pathname).slice(whole ? directory.length : 1);
     const target = path === '' || path.endsWith('/') ? `${path}index.html` : path;
     check(f, () => {
       assert.ok(files.includes(target), `no page for ${to}`);
@@ -54,7 +58,7 @@ const root = map[0];
 check('sitemap.xml', () => assert.deepEqual(map.map((u) => `/${u.slice(root.length)}`).sort(), html.filter((f) => f !== '404.html').map(addressOf).sort()));
 check('robots.txt', () => assert.ok(read('robots.txt').includes(`\nSitemap: ${root}sitemap.xml\n`)));
 const sources = readdirSync(new URL('../src/', import.meta.url), { recursive: true, withFileTypes: true }).filter((f) => f.isFile() && readFileSync(join(f.parentPath, f.name), 'utf8').includes(new URL(root).host)).map((f) => f.name);
-check('the address of the site', () => assert.deepEqual(sources, ['address.ts']));
+check('the address of the site', () => assert.deepEqual(sources, new URL(root).host.endsWith('.example') ? ['address.ts'] : []));
 if (new URL(root).host.endsWith('.example')) console.log(`note the address of the site is still a placeholder: ${root}`);
 console.log(`     ${html.length} pages, ${links} links inside, ${outside.size} to other sites: ${[...outside].join(' ')}`);
 
@@ -62,7 +66,8 @@ console.log(`     ${html.length} pages, ${links} links inside, ${outside.size} t
 const TYPES = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml', '.txt': 'text/plain', '.xml': 'application/xml', '.json': 'application/json' };
 const web = createServer((q, r) => {
   if (q.url === '/axe.js') return r.writeHead(200, { 'content-type': 'text/javascript' }).end(axe);
-  const path = decodeURIComponent(q.url.split('?')[0]).slice(1);
+  const asked = decodeURIComponent(q.url.split('?')[0]);
+  const path = asked.slice(asked.startsWith(directory) ? directory.length : 1);
   const file = path === '' || path.endsWith('/') ? `${path}index.html` : path;
   const there = files.includes(file);
   r.writeHead(there ? 200 : 404, { 'content-type': there ? TYPES[extname(file)] ?? 'application/octet-stream' : 'text/html' }).end(readFileSync(join(BUILD, there ? file : '404.html')));

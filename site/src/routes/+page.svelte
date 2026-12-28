@@ -88,7 +88,7 @@ npx pbvex deploy --url http://127.0.0.1:8090`;
 
 </main>
 
-<footer><div class="wrap"><p><strong>PBVex</strong></p><p class="soft small">Written in Blood. MIT license. Source: <a href="https://github.com/nathabonfim59/pbvex">github.com/nathabonfim59/pbvex</a>. Contact: [to be decided].</p></div></footer>
+<footer><div class="wrap"><p><strong>PBVex</strong></p><p class="soft small">Written in Blood. MIT license. Source: <a href="https://github.com/nathabonfim59/pbvex">github.com/nathabonfim59/pbvex</a>. Questions and bugs: <a href="https://github.com/nathabonfim59/pbvex/issues">issues on GitHub</a>.</p></div></footer>
 
 <style>
   .ink { background: var(--ink); color: #fff; }

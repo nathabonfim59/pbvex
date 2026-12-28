@@ -68,6 +68,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm check
           pnpm test
+          VITE_ADDRESS=https://nathabonfim59.github.io/pbvex pnpm test
 
   server:
     runs-on: ubuntu-24.04

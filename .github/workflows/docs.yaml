@@ -1,7 +1,9 @@
 name: Publish Documentation
 
-# Only by hand.
 on:
+  push:
+    branches:
+      - master
   workflow_dispatch:
 
 concurrency:
