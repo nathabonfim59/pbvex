@@ -52,6 +52,15 @@ for (const f of html) {
     });
   }
 }
+const found = JSON.parse(read('search.json'));
+check('search.json', () => {
+  for (const { at, title, text } of found) {
+    const [path, id] = at.split('#');
+    assert.ok(title && ids.get(`docs/${path}index.html`), `no page for ${at}`);
+    if (id) assert.ok(ids.get(`docs/${path}index.html`).has(id), `no such place: ${at}`);
+    assert.ok(!/<|```/.test(title) && !text.includes('```'), `not plain: ${title}`);
+  }
+});
 check('404.html', () => assert.ok(!/(href|src)="\./.test(read('404.html')), 'it has relative addresses, which break in a directory'));
 const map = [...read('sitemap.xml').matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
 const root = map[0];
@@ -105,7 +114,7 @@ const looks = [['light', 1280], ['light', 360], ['dark', 1280], ['dark', 360]].m
       return { wide: document.documentElement.scrollWidth, dark: getComputedStyle(document.documentElement).backgroundColor, faults: violations.map((v) => v.id + ': ' + v.nodes.slice(0, 3).map((n) => n.target.join(' ') + ' ' + n.failureSummary.split('\\n').slice(1, 2).join('').trim()).join(' | ')) };`);
     check(`${path} ${scheme} ${width}`, () => {
       assert.ok(wide <= width, `it is ${wide} wide`);
-      assert.equal(dark, scheme === 'dark' ? 'rgb(18, 20, 23)' : 'rgb(255, 255, 255)');
+      assert.equal(dark, scheme === 'dark' ? 'rgb(8, 11, 17)' : 'rgb(250, 251, 253)');
       assert.deepEqual(faults, []);
     });
   }
@@ -139,15 +148,66 @@ const keyboard = () => browser('keyboard', async ({ cli, run, check }) => {
   // The files of the example are tabs: arrows change between them.
   await cli('open', `${base}/`);
   await run(`document.querySelector('[role=tab][aria-selected=true]').focus();`);
-  const shown = () => run(`return [document.activeElement.textContent, document.querySelector('[role=tab][aria-selected=true]').textContent, [...document.querySelectorAll('.sheet > div')].filter((e) => e.checkVisibility({ visibilityProperty: true })).length];`);
-  for (const [key, name] of [['ArrowRight', 'messages.ts'], ['End', 'Chat.svelte'], ['ArrowRight', 'schema.ts'], ['ArrowLeft', 'Chat.svelte'], ['Home', 'schema.ts']]) {
+  const shown = () => run(`return [document.activeElement.querySelector('code')?.textContent, document.querySelector('[role=tab][aria-selected=true] code').textContent, [...document.querySelectorAll('.sheet > div')].filter((e) => e.checkVisibility({ visibilityProperty: true })).length];`);
+  for (const [key, name] of [['ArrowRight', 'tasks.ts'], ['End', 'Tasks.tsx'], ['ArrowRight', 'schema.ts'], ['ArrowLeft', 'Tasks.tsx'], ['Home', 'schema.ts']]) {
     await cli('press', key);
     const is = await shown();
     check(`tabs, ${key}`, () => assert.deepEqual(is, [name, name, 1]));
   }
 });
 
-await Promise.all([...looks, keyboard].map((f) => f()));
+const tools = () => browser('search, copy, look and menu', async ({ cli, run, check }) => {
+  const settled = async (code) => { for (let i = 0; i < 50; i++) { const got = await run(code); if (got) return got; await new Promise((r) => setTimeout(r, 100)); } return null; };
+  await cli('set', 'viewport', '1280', '780');
+  await cli('set', 'media', 'light');
+  // From a page some directories down, and from the one for addresses that don't exist.
+  for (const path of ['/docs/reference/client/', '/no/such/page']) {
+    await cli('open', base + path);
+    await cli('press', 'Control+k');
+    await run(`const i = document.querySelector('dialog input'); i.value = 'upload link'; i.dispatchEvent(new Event('input'));`);
+    const first = await settled(`return document.querySelector('dialog li a')?.href`);
+    check(`search on ${path}`, () => assert.match(first ?? 'nothing', /\/docs\/(files|images)\//));
+    await cli('press', 'ArrowDown');
+    const at = await run(`return document.activeElement === document.querySelector('dialog li a')`);
+    check('search, arrow', () => assert.ok(at));
+  }
+  await run(`document.querySelector('dialog li a').click()`);
+  const there = await settled(`return document.querySelector('article') && location.pathname`);
+  check('search, a result', () => assert.match(there ?? '', /docs\/(files|images)\/$/));
+
+  await cli('open', `${base}/docs/getting-started/`);
+  await run(`navigator.clipboard.writeText = async (t) => { window.copied = t; }; document.querySelector('[data-copy]').click();`);
+  const copied = await settled(`return window.copied && [copied, document.querySelector('[data-copy]').textContent]`);
+  check('copy', () => assert.deepEqual([copied?.[0].startsWith('mkdir chat\ncd chat\n'), copied?.[1]], [true, 'Copied']));
+
+  await run(`document.querySelector('[data-look]').click()`);
+  await cli('open', `${base}/docs/files/`);
+  const page = await run(`return getComputedStyle(document.documentElement).backgroundColor`);
+  check('the look stays', () => assert.equal(page, 'rgb(8, 11, 17)'));
+
+  // The place in the outline follows, and the list of pages shows the one that is open.
+  await cli('open', `${base}/docs/reference/svelte/`);
+  const list = await run(`const a = document.querySelector('#all-pages [aria-current]').getBoundingClientRect(); return a.top > 0 && a.bottom < innerHeight`);
+  check('list of pages', () => assert.ok(list, 'the open page is out of sight'));
+  await run(`document.documentElement.style.scrollBehavior = 'auto'; scrollTo(0, document.documentElement.scrollHeight)`);
+  const last = await settled(`return [...document.querySelectorAll('[data-outline] a')].at(-1).hasAttribute('aria-current')`);
+  check('outline', () => assert.ok(last));
+
+  await cli('set', 'viewport', '360', '780');
+  const open = () => run(`return document.getElementById('all-pages').checkVisibility()`);
+  const was = [await open()];
+  for (const b of ['.open', '.shut']) { await run(`document.querySelector('${b}').click()`); was.push(await open()); }
+  check('menu', () => assert.deepEqual(was, [false, true, false]));
+});
+
+const live = () => browser('live', async ({ cli, run, check }) => {
+  await cli('open', `${base}/`);
+  await new Promise((r) => setTimeout(r, 500));
+  const seen = await run(`const ticked = () => [...document.querySelectorAll('.pages section')].map((s) => s.querySelectorAll('[aria-pressed=true]').length); const before = ticked(); document.querySelectorAll('.pages section')[1].querySelectorAll('button')[1].click(); await new Promise((r) => setTimeout(r, 1300)); return [before, ticked()];`);
+  check('a tick reaches every page', () => assert.deepEqual(seen, [[1, 1, 1], [2, 2, 2]]));
+});
+
+await Promise.all([...looks, keyboard, tools, live].map((f) => f()));
 web.close();
 for (const f of failures) console.log(`FAIL ${f}`);
 process.exitCode = failures.length ? 1 : 0;

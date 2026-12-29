@@ -1,6 +1,7 @@
 <script lang="ts">
   import '../../app.css';
   import { resolve } from '$app/paths';
+  import Footer from '#lib/Footer.svelte';
   import Header from '#lib/Header.svelte';
 </script>
 
@@ -16,8 +17,9 @@
   <p>The address may have a typing error, or the page has moved.</p>
   <p><a href={resolve('docs/')}>All pages of the documentation</a></p>
 </main>
+<Footer />
 
 <style>
-  main { padding-block: clamp(3rem, 10vw, 7rem); display: grid; gap: 1rem; outline: none; }
-  h1 { font-size: 2.2rem; }
+  main { padding-block: clamp(4rem, 12vw, 9rem); display: grid; gap: 1rem; outline: none; min-height: calc(100dvh - 12rem); align-content: center; }
+  p { color: var(--soft); }
 </style>

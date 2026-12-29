@@ -1,32 +1,83 @@
+/*
+ * The look of the site comes from the logo, which is rows of a table: bars with square ends, one of them changed.
+ * A bar marks a section, the page one is on, and in the drawings of the first page whatever PBVex is doing.
+ * Inter is for reading, JetBrains Mono only for what one types and what a machine prints.
+ */
+@font-face { font-family: Inter; font-weight: 100 900; font-display: swap; src: url('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2') format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-weight: 100 800; font-display: swap; src: url('@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2'); }
 :root {
   color-scheme: light dark;
-  --page: light-dark(#ffffff, #121417);
-  --side: light-dark(#f3f5f8, #181b20);
-  --line: light-dark(#dfe3e9, #2a2f37);
-  --text: light-dark(#181c22, #e6e9ee);
-  --soft: light-dark(#59626f, #98a2b0);
+  --page: light-dark(#fafbfd, #080b11);
+  --card: light-dark(#eef2f9, #10151f);
+  --bar: light-dark(#c9d7ee, #21375f);
+  --head: light-dark(#dde6f4, #16233b);
+  --on-head: light-dark(#2c4263, #b4c8ea);
+  --line: light-dark(#dbe1eb, #1e2633);
+  --text: light-dark(#12161c, #f0f3f8);
+  --soft: light-dark(#474f5c, #b4bcc9);
   --accent: light-dark(#234e96, #8fb5f2);
-  --ink: light-dark(#1c4080, #16294a);
-  --ink-soft: #c3d2ec;
-  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
-  font: 17px/1.6 system-ui, sans-serif;
+  --on-accent: light-dark(#ffffff, #0b1730);
+  /* The field at the top and the bottom is the same in both looks. */
+  --field: #132c5c;
+  --field-deep: #0c1e42;
+  --field-bar: #2a4f93;
+  --field-soft: #c5d4ef;
+  --bright: #8fb8ff;
+  --code-comment: light-dark(#5b6675, #8f9bad);
+  --code-string: light-dark(#17683f, #85d3a9);
+  --code-word: light-dark(#234e96, #8fb5f2);
+  --code-name: light-dark(#6b3fa0, #c9aef5);
+  --sans: Inter, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --top: 4rem;
+  font: 16.5px/1.65 var(--sans);
   color: var(--text);
   background: var(--page);
+  scroll-padding-top: calc(var(--top) + 1rem);
+  -webkit-font-smoothing: antialiased;
 }
+/* Chosen with the button in the header. A rule, because the build turns `light-dark` into something that needs one. */
+:root[data-look='light'] { color-scheme: light; }
+:root[data-look='dark'] { color-scheme: dark; }
 * { box-sizing: border-box; }
 body { margin: 0; }
-h1, h2, h3, p, pre, dl, dd, ul { margin: 0; }
-h1 { font-size: clamp(2.2rem, 1.3rem + 4vw, 3.9rem); line-height: 1.04; letter-spacing: -0.035em; font-weight: 700; text-wrap: balance; }
-h2 { font-size: clamp(1.5rem, 1.2rem + 1.3vw, 2.1rem); line-height: 1.15; letter-spacing: -0.022em; font-weight: 680; text-wrap: balance; }
-h3 { font-size: 1rem; font-weight: 640; }
-a { color: var(--accent); text-underline-offset: 3px; }
-code, pre { font-family: var(--mono); font-size: 0.86em; }
-code { overflow-wrap: anywhere; }
-pre { overflow-x: auto; line-height: 1.6; }
+h1, h2, h3, p, pre, dl, dd, ul, ol, figure { margin: 0; }
+h1, h2, h3 { text-wrap: balance; }
+h1 { font-size: clamp(2.1rem, 4vw, 2.8rem); line-height: 1.08; letter-spacing: -0.034em; font-weight: 660; }
+h2 { font-size: clamp(1.8rem, 3.2vw, 2.6rem); line-height: 1.1; letter-spacing: -0.032em; font-weight: 640; }
+h3 { font-size: 1.05rem; font-weight: 630; letter-spacing: -0.012em; }
+strong { font-weight: 640; }
+p { text-wrap: pretty; }
+a { color: var(--accent); text-underline-offset: 3px; text-decoration-thickness: 1px; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+/* No ligatures: the two dashes of an option have to look like two. */
+code, pre, kbd { font-family: var(--mono); font-size: 0.86em; font-variant-ligatures: none; }
+code { overflow-wrap: anywhere; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+pre { overflow-x: auto; line-height: 1.65; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-.wrap { width: min(70rem, 100%); margin-inline: auto; padding-inline: clamp(1.1rem, 4vw, 2.5rem); }
-.skip { position: absolute; left: -99rem; background: var(--page); color: var(--accent); padding: 0.5rem 0.9rem; z-index: 5; }
+::selection { background: var(--accent); color: var(--on-accent); }
+[hidden] { display: none !important; }
+.wrap { width: min(calc(75rem + 2 * var(--side)), 100%); margin-inline: auto; padding-inline: var(--side); --side: clamp(1.1rem, 4vw, 3.5rem); }
+.skip { position: absolute; left: -99rem; background: var(--page); color: var(--accent); padding: 0.5rem 0.9rem; z-index: 9; }
 .skip:focus { left: 0.5rem; top: 0.5rem; }
-.soft { color: var(--soft); }
-.small { font-size: 0.88rem; }
+.icon { width: 1.25rem; height: 1.25rem; flex: none; fill: none; stroke: currentColor; stroke-width: 1.75; }
+.code .c { color: var(--code-comment); }
+.code .s { color: var(--code-string); }
+.code .k { color: var(--code-word); }
+.code .f { color: var(--code-name); }
+
+/* The search is made by static/site.js. */
+dialog.search { width: min(40rem, calc(100vw - 2rem)); max-height: min(36rem, calc(100dvh - 6rem)); margin: 4.5rem auto auto; padding: 0; border: 0; border-radius: 0.5rem; color: var(--text); background: var(--page); box-shadow: 0 0 0 1px var(--line), 0 1.5rem 4rem #0006; overflow: hidden; }
+dialog.search[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
+dialog.search::backdrop { background: #060a13a6; }
+dialog.search input { font: 1.05rem var(--sans); width: 100%; border: 0; border-bottom: 1px solid var(--line); padding: 1.05rem 1.2rem; color: inherit; background: none; }
+dialog.search input:focus-visible { outline: 0; border-color: var(--accent); box-shadow: inset 0 -1px var(--accent); }
+dialog.search ul { list-style: none; padding: 0.5rem; overflow-y: auto; }
+dialog.search a { display: block; padding: 0.55rem 0.7rem; border-radius: 4px; color: inherit; text-decoration: none; line-height: 1.45; }
+dialog.search input::-webkit-search-cancel-button { display: none; }
+/* Enter opens the first one, so it looks chosen until another is. */
+dialog.search a:is(:hover, :focus-visible), dialog.search input:focus + div li:first-child a { background: var(--head); outline: 0; box-shadow: inset 3px 0 var(--accent); }
+dialog.search b { font-weight: 600; }
+dialog.search small { display: block; font-size: 0.85rem; color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+dialog.search p { padding: 1.1rem 1.2rem; color: var(--soft); }
 @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }

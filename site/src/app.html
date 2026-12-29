@@ -4,7 +4,11 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#132c5c" />
     <link rel="icon" href="%sveltekit.assets%/icon.svg" />
+    <!-- Before anything is drawn, so that a chosen look doesn't flash the other one. -->
+    <script>try { const look = localStorage.getItem('look'); if (look) document.documentElement.dataset.look = look; } catch {}</script>
+    <script defer src="%sveltekit.assets%/site.js"></script>
     %sveltekit.head%
   </head>
   <body>
