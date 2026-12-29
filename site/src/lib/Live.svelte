@@ -1,43 +1,85 @@
 <script lang="ts">
-  /** Two people with the same live query. Nothing leaves the page. */
-  let messages = $state([{ id: 1, from: 'Ada', body: 'Is the new version up?' }, { id: 2, from: 'Grace', body: 'Since this morning.' }]);
-  const people = ['Ada', 'Grace'];
-  let drafts = $state(['Good, then I’ll tell them', '']);
-  let next = 3;
-  function send(e: SubmitEvent, i: number) {
-    e.preventDefault();
-    const body = drafts[i]!.trim();
-    if (!body) return;
-    messages = [...messages, { id: next++, from: people[i]!, body }].slice(-4);
-    drafts[i] = '';
+  /** The same live query in three pages, and what happens in between when a task is ticked. Nothing leaves the page. */
+  let tasks = $state([
+    { id: 1, title: 'Write the schema', done: true },
+    { id: 2, title: 'Book the room', done: false },
+    { id: 3, title: 'Send the invites', done: false },
+  ]);
+  const pages = ['React', 'Svelte', 'Plain HTML'];
+  const steps: [name: string, text: string][] = [
+    ['tasks.set', 'runs as one transaction'],
+    ['tasks.list', 'read this row, so it runs again'],
+    ['Every page', 'gets the new result'],
+  ];
+  /** The step that is happening, or none. */
+  let at = $state(-1);
+  let changed = $state(0);
+  let from = $state(-1);
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  async function tick(id: number, page: number) {
+    if (at >= 0) return;
+    [changed, from] = [id, page];
+    at = 0;
+    await wait(420);
+    at = 1;
+    await wait(420);
+    at = 2;
+    const t = tasks.find((t) => t.id === id)!;
+    t.done = !t.done;
+    await wait(900);
+    [at, changed, from] = [-1, 0, -1];
   }
 </script>
 
 <div class="live">
-  {#each people as who, i (who)}
-    <section aria-label="{who}’s window">
-      <h3>{who}</h3>
-      <ul aria-live={i ? undefined : 'polite'}>{#each messages as m (m.id)}<li class={{ own: m.from === who }}><span class="soft small">{m.from}</span> {m.body}</li>{/each}</ul>
-      <form onsubmit={(e) => send(e, i)}><input aria-label="Message from {who}" maxlength="80" placeholder="Say something" bind:value={drafts[i]} /><button>Send</button></form>
-    </section>
-  {/each}
+  <div class="wrap pages">
+    {#each pages as name, i (name)}
+      <section aria-label="Page in {name}">
+        <h2>{name}</h2>
+        {#each tasks as t (t.id)}
+          <button type="button" aria-pressed={t.done} class={{ now: changed === t.id && (at === 2 || from === i) }} onclick={() => tick(t.id, i)}><svg viewBox="0 0 16 16" aria-hidden="true"><path class="box" d="M1.5 1.5h13v13h-13Z" />{#if t.done}<path d="m4.4 8.2 2.5 2.5 4.8-5.3" />{/if}</svg><span>{t.title}</span></button>
+        {/each}
+      </section>
+    {/each}
+  </div>
+  <!-- The server: one bar over the whole width, whose cells are what it does. -->
+  <ol class="server">
+    <li class="end" aria-hidden="true"></li>
+    {#each steps as [name, text], i (name)}<li class={{ on: at === i }}><b class={{ code: name.includes('.') }}>{name}</b><span>{text}</span></li>{/each}
+    <li class="end" aria-hidden="true"></li>
+  </ol>
+  <p class="wrap">Tick a task on any page. This drawing runs only here, without a server.</p>
 </div>
-<p class="soft small note">A drawing of the idea that runs only in this page, without a server.</p>
 
 <style>
-  .live { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(17rem, 100%), 1fr)); border: 1px solid var(--line); background: var(--page); }
-  section { display: grid; grid-template: auto 1fr auto / minmax(0, 1fr); min-width: 0; }
-  section + section { border-left: 1px solid var(--line); }
-  h3 { padding: 0.6rem 1rem; background: var(--side); border-bottom: 1px solid var(--line); }
-  ul { list-style: none; padding: 1rem; display: grid; gap: 0.45rem; align-content: end; min-height: 12.5rem; }
-  li { overflow-wrap: anywhere; line-height: 1.4; border-left: 3px solid var(--line); padding-left: 0.6rem; }
-  li.own { border-color: var(--accent); }
-  li span { display: block; }
-  form { display: flex; border-top: 1px solid var(--line); }
-  input { flex: 1; min-width: 0; font: inherit; font-size: 1rem; color: inherit; background: none; border: 0; padding: 0.7rem 1rem; }
-  button { font: 600 0.95rem system-ui, sans-serif; color: var(--accent); background: none; border: 0; padding: 0 1.1rem; min-height: 2.75rem; cursor: pointer; }
-  input:focus-visible, button:focus-visible { outline-offset: -3px; }
-  .note { margin-top: 0.6rem; }
-  @media (max-width: 38rem) { section + section { border-left: 0; border-top: 1px solid var(--line); } }
-  @media (prefers-reduced-motion: no-preference) { li { animation: in 0.25s ease-out; } @keyframes in { from { opacity: 0; translate: 0 0.4rem; } } }
+  .live { --gap: 4px; margin-top: clamp(2.6rem, 5vw, 4.4rem); }
+  .pages { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap); }
+  section { display: grid; gap: var(--gap); align-content: start; padding: 0.9rem 1.2rem 1.5rem; background: var(--field-deep); }
+  h2 { line-height: 1.6; letter-spacing: 0; font-weight: 630; padding: 0 0 0.45rem; font-size: 0.92rem; color: var(--field-soft); }
+  button { display: flex; align-items: center; gap: 0.75rem; min-width: 0; min-height: 2.9rem; padding: 0.4rem 0.9rem; background: #1b3a74; color: #fff; font-size: 0.98rem; font-weight: 500; text-align: left; }
+  button:hover { background: #24498e; }
+  button.now { background: var(--bright); color: #0b1730; }
+  button:focus-visible { outline-color: #fff; outline-offset: -4px; }
+  button svg { width: 1.05rem; flex: none; fill: none; stroke: currentColor; stroke-width: 2; }
+  button[aria-pressed='true']:not(.now) .box { fill: #fff; stroke: #fff; }
+  button[aria-pressed='true']:not(.now) path:not(.box) { stroke: var(--field); }
+  button[aria-pressed='true'] span { text-decoration: line-through; text-decoration-thickness: 1px; }
+  .server { --edge: max(var(--side), calc((100vw - 75rem) / 2)); --side: clamp(1.1rem, 4vw, 3.5rem); list-style: none; padding: 0; display: grid; grid-template-columns: calc(var(--edge) - var(--gap)) repeat(3, minmax(0, 1fr)) calc(var(--edge) - var(--gap)); gap: var(--gap); }
+  li { display: flex; flex-wrap: wrap; align-items: center; gap: 0 0.8rem; min-height: 4.1rem; padding: 0.6rem 1.2rem; background: var(--field-bar); color: #fff; line-height: 1.4; }
+  li b { font-weight: 640; }
+  li .code { font: 650 1rem var(--mono); }
+  li span { font-size: 0.93rem; }
+  li.end { padding: 0; }
+  li.on { background: var(--bright); color: #0b1730; }
+  p { margin-top: 1rem; font-size: 0.94rem; color: var(--field-soft); }
+  @media (max-width: 52rem) {
+    .pages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    section:last-child { display: none; }
+    section { padding-inline: 0.7rem; }
+    button { gap: 0.5rem; padding-inline: 0.6rem; font-size: 0.9rem; line-height: 1.25; }
+    .server { grid-template-columns: minmax(0, 1fr); }
+    .end { display: none; }
+    li { min-height: 3.2rem; padding-inline: var(--side); }
+  }
+  @media (prefers-reduced-motion: no-preference) { li, button { transition: background-color 0.18s; } }
 </style>
