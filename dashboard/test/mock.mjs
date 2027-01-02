@@ -77,6 +77,7 @@ export function start({ port = 0, empty = false, old = false } = {}) {
   const files = empty ? [] : Array.from({ length: 7 }, (_, i) => ({ storageId: `pbv_${randomBytes(16).toString('hex')}`, filename: ['cat.svg', 'report.pdf', 'notes.txt'][i % 3], contentType: ['image/svg+xml', 'application/pdf', 'text/plain'][i % 3], size: 20480 * (i + 1), sha256: randomBytes(32).toString('hex'), createdBy: i % 2 ? `pocketbase:_pb_users_auth_:${accounts.users[i].id}` : '', createdAt: iso(began - i * 5e7), ...(i % 3 ? {} : { width: 640, height: 480, thumbs: ['100x100'] }) }));
   const never = '0001-01-01T00:00:00Z';
   const jobs = [];
+  let cronsOn = true;
   const addJob = (status, f, at, more = {}) => { const j = { id: raw(), deploymentId: deployments[0]?.deploymentId ?? '', type: 'scheduled', status, scheduledAt: iso(at), started: status === 'pending' ? never : iso(at), finished: ['pending', 'running'].includes(status) ? never : iso(at + 340), attempts: status === 'pending' ? 0 : 1, leaseExpiresAt: never, function: f.name, component: f.component, args: {}, ...more }; jobs.unshift(j); return j; };
   if (!empty) {
     for (let i = 60; i > 0; i--) addJob(i % 11 ? 'completed' : 'failed', cleanup, began - i * 3.6e6, i % 11 ? { result: 3 } : { error: 'TypeError: cannot read properties of null', metadata: { errorType: 'handler_execution', errorMessage: 'TypeError: cannot read properties of null' } });
@@ -214,8 +215,8 @@ export function start({ port = 0, empty = false, old = false } = {}) {
       }
       case 'GET logs': return kept(entries, 'entries', q, (x) => (!q.level || levels.indexOf(x.level) >= levels.indexOf(q.level)) && (!q.function || x.fields.function === q.function) && (!q.requestId || x.fields.requestId === q.requestId) && (!q.search || x.message.toLowerCase().includes(q.search.toLowerCase())));
       case 'GET runs': return kept(runs, 'runs', q, (x) => (!q.function || x.function === q.function) && (!q.outcome || x.outcome === q.outcome || (q.outcome === 'failed' && x.outcome !== 'ok')));
-      case 'GET crons': return { crons: cleanup ? [{ name: 'cleanup', schedule: '0 3 * * *', function: cleanup.name, args: {}, nextRun: iso(new Date().setUTCHours(27, 0, 0, 0)) }] : [] };
-      case 'POST crons': if (a !== 'cleanup' || b !== 'run') lost('No such schedule.'); return { jobId: addJob('completed', cleanup, Date.now(), { result: 3 }).id };
+      case 'GET crons': return { on: cronsOn, crons: cleanup ? [{ name: 'cleanup', schedule: '0 3 * * *', function: cleanup.name, args: {}, nextRun: cronsOn ? iso(new Date().setUTCHours(27, 0, 0, 0)) : null }] : [] };
+      case 'POST crons': if (!b && (a === 'on' || a === 'off')) { cronsOn = a === 'on'; return { on: cronsOn }; } if (a !== 'cleanup' || b !== 'run') lost('No such schedule.'); return { jobId: addJob('completed', cleanup, Date.now(), { result: 3 }).id };
       case 'GET files': { const list = files.filter((f) => (!q.search || f.filename.includes(q.search) || f.storageId === q.search) && (!q.type || f.contentType.startsWith(q.type))); const [x, nextCursor] = page(list, q, hash([q.search, q.type])); return { files: x, nextCursor, total: files.length, totalBytes: files.reduce((t, f) => t + f.size, 0) }; }
       case 'POST files': { const f = files.find((x) => x.storageId === a) ?? lost('File not found.'); const key = raw(); links.set(key, f); return { path: `${V1}/storage/${a}?t=${key}`, expiresAt: iso(Date.now() + 9e5) }; }
       case 'DELETE files': { const i = files.findIndex((x) => x.storageId === a); if (i < 0) lost('File not found.'); files.splice(i, 1); return [204]; }

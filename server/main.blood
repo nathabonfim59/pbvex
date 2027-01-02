@@ -14,6 +14,9 @@ Usage:
   pbvex superuser password-only            let administrators sign in without a second step again
   pbvex export FILE                        write everything to a new file
   pbvex restore FILE                       fill an empty database from such a file
+  pbvex detach --dir COPY                  make a server of its own out of a copy of another one's data:
+                                           ends sessions, removes waiting jobs and administrators
+  pbvex crons on|off                       let the schedules of the app run, or not
   pbvex import OLD_DIR --dir NEW_DIR       copy the data of a PocketBase version of PBVex
 
 Flags:
@@ -89,6 +92,14 @@ priv fn command_line() -> u8 needs { http.Client.Host, std.os.Libc } fails { Inv
         std.sys.Stdio.write_out(import_data(c.command[1], c.dir)?)?
         return 0
     }
+    if c.command[0] == "detach" {
+        if c.command.len() != 1 { return bad("usage: pbvex detach --dir COPY")? }
+        // Done to the wrong data, this would lock out its administrators.
+        let named = false
+        for a in args { if a == "--dir" || a.starts_with("--dir=") || a == "--databaseUrl" || a.starts_with("--databaseUrl=") { named = true } }
+        if !named { return bad("name the copy to detach with --dir")? }
+        if c.database == "" && !std.sys.Fs.exists("${c.dir}/pbvex.db")? { return bad("there is no data in ${c.dir}")? }
+    }
     if c.command[0] == "serve" && c.command.len() == 1 && !guarded { return stand_guard(args)? }
     std.sys.Fs.make_dir_all(c.dir)?
     let turso: Option<TursoAddress> = .None
@@ -123,6 +134,16 @@ priv fn run_command(c: Config, vars: Map<str, str>, remote: Option<Remote>) -> u
             0
         },
         "superuser" => superuser(c.command)?,
+        "detach" => {
+            std.sys.Stdio.write_out(detach()?)?
+            0
+        },
+        "crons" => {
+            if c.command.len() != 2 || (c.command[1] != "on" && c.command[1] != "off") { return bad("usage: pbvex crons on|off")? }
+            switch_crons(c.command[1] == "on")?
+            std.sys.Stdio.write_out("Schedules are ${c.command[1]}\n")?
+            0
+        },
         // The tables are always up to date.
         "migrate" => 0,
         "serve" => {

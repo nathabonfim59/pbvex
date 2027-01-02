@@ -151,6 +151,7 @@ pub fn admin_api(a: Ask, o: WebOptions, keys: KeyRing, parts: Vec<str>, me: str)
         "GET logs 1" => json_page(200, Journal.lines(log_search(a)?)),
         "GET runs 1" => json_page(200, Journal.runs(log_search(a)?)),
         "GET crons 1" => json_page(200, admin_crons()?),
+        "POST crons 2" if id == "on" || id == "off" => set_crons(id == "on", me)?,
         "POST crons 3" if verb == "run" => run_cron(id, me)?,
         "GET files 1" => json_page(200, admin_files(a)?),
         "POST files 2" if id == "upload" => admin_upload(me)?,
@@ -364,7 +365,8 @@ pub fn next_run(c: Cron, now: i64) -> Option<i64> {
 }
 
 priv fn admin_crons() -> Json needs { Api } fails { ApiError } {
-    if (active_id() ?? db_down()?) == "" { return Json.object().with("crons", .Arr([])) }
+    let on = crons_on() ?? db_down()?
+    if (active_id() ?? db_down()?) == "" { return Json.object().with("on", .Bool(on)).with("crons", .Arr([])) }
     let d = need_active()?
     let now = now_ms()
     let list = std.sync.Shared.with(d) { d =>
@@ -372,13 +374,20 @@ priv fn admin_crons() -> Json needs { Api } fails { ApiError } {
         let written: Map<str, str> = Map.new()
         for j in member_list(d.manifest.json, "cronJobs") { written.insert(j.text("name") ?? "", j.text("schedule") ?? "") }
         for c in d.manifest.crons {
-            let next: Json = if next_run(c.schedule, now) is .Some(t) { Json.str(iso_ms(t)) } else { Json.Null }
+            let next: Json = Json.Null
+            if on { if next_run(c.schedule, now) is .Some(t) { next = Json.str(iso_ms(t)) } }
             list.push(Json.object().with("name", Json.str(c.name)).with("schedule", Json.str(written.lookup(c.name) ?? "")).with("function", Json.str(c.function)).with("args", c.args.clone()).with("nextRun", next))
         }
         list
     }
     std.sync.Shared.release(move d)
-    Json.object().with("crons", .Arr(list))
+    Json.object().with("on", .Bool(on)).with("crons", .Arr(list))
+}
+
+priv fn set_crons(on: bool, me: str) -> HttpOut needs { Api } fails { ApiError } {
+    switch_crons(on) ?? db_down()?
+    note_change(me, if on { "crons.on" } else { "crons.off" }, [])
+    json_page(200, Json.object().with("on", .Bool(on)))
 }
 
 priv fn run_cron(name: str, me: str) -> HttpOut needs { Api } fails { ApiError } {

@@ -68,7 +68,7 @@ part('functions, logs and jobs', {}, async ({ run }) => {
   assert.equal(after, before + 1);
   await run(`await set('select[aria-label=Level]', 'error'); await until(() => [...document.querySelectorAll('.level')].every((x) => x.textContent.trim() === 'error')); await set('input[type=search]', 'nothing like it'); await sees('No entry matches.');`);
   await run(`await go('#/logs?show=runs'); await until(() => document.querySelectorAll('tbody tr').length > 50); await set('select[aria-label=Outcome]', 'failed'); await until(() => ![...document.querySelectorAll('tbody td:nth-child(3)')].some((x) => x.textContent.trim() === 'ok'));`);
-  await run(`await go('#/jobs'); await sees('cleanup'); await click('button', 'Run now'); await until(() => $('dialog h2', 'Job ')); await sees('completed'); await click('dialog button', 'Close');`);
+  await run(`await go('#/jobs'); await sees('cleanup'); await click('button', 'Turn off'); await sees('Schedules are off'); await click('button', 'Turn on'); await until(() => $('button', 'Turn off')); await click('button', 'Run now'); await until(() => $('dialog h2', 'Job ')); await sees('completed'); await click('dialog button', 'Close');`);
   await run(`await set('select[aria-label=Status]', 'pending'); await until(() => document.querySelectorAll('section:nth-of-type(2) tbody tr').length === 1); await click('section:nth-of-type(2) td a'); await click('dialog button', 'Cancel it'); await sees('canceled'); await click('dialog button', 'Run again'); await sees('It runs again now.');`);
 });
 

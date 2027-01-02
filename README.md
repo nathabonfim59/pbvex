@@ -166,6 +166,7 @@ PBVEX_REPO=$PWD node conformance/live/compare.mjs URL_A URL_B conformance/app/ar
 PBVEX_REPO=$PWD node conformance/live/databases.mjs SERVER                  # snapshots, conflicts, arithmetic, speed
 PBVEX_REPO=$PWD node conformance/live/schema.mjs SERVER                     # schema changes and migrations
 conformance/live/move.sh SERVER DATA_DIR EMPTY_DATABASE_URL...           # export and restore, through each database
+node conformance/live/detach.mjs SERVER [EMPTY_DATABASE_URL]              # a copy that has nothing to do with the original
 ```
 
 With `PBVEX_DATABASE_URL` set to an empty database, `databases.mjs`, `schema.mjs`, `services.py` and `smoke.sh` test

@@ -1,0 +1,45 @@
+/// Makes a server of its own out of a copy of another one's data.
+namespace pbvex
+
+priv const CRONS: str = "crons"
+
+/// Whether the schedules of the active deployment add jobs.
+pub fn crons_on() -> bool needs { sql.Db } fails { sql.Error } { get_state(CRONS)? != .Some("off") }
+
+pub fn switch_crons(on: bool) needs { sql.Db } fails { sql.Error } { set_state(CRONS, if on { "on" } else { "off" })? }
+
+/// Takes from a copy what ties it to the original: what signs sessions and links, secrets of other services, jobs
+/// that wait, schedules and administrators. Documents, files, accounts and the code stay. So do the keys of ids,
+/// because documents hold ids. It happens completely or not at all, and doing it again does no harm.
+pub fn detach() -> str needs { sql.Db, std.sys.Random } fails { Invalid, sql.Error, std.os.Errno } {
+    if active_id()? == "" && sql.scalar<i64>("SELECT (SELECT count(*) FROM pbvex_accounts) + (SELECT count(*) FROM pbvex_tables) + (SELECT count(*) FROM pbvex_files)", [])? == 0 { return bad("there is nothing to detach: the database is empty")? }
+    sql.tx_with(.Immediate) { mut t => provide { sql.InTx(t.id()) } {
+        for row in sql.query_as<OneId>("SELECT id FROM pbvex_groups ORDER BY id", [])? {
+            let g = find_group(row.id)? ?? continue
+            renew_secrets(mut g)?
+            save_group(g)?
+        }
+        // Somebody new has to get in with a password alone.
+        reset_admin_sign_in()?
+        let admins = remove_admins()?
+        for t in ["pbvex_codes", "pbvex_url_keys", "pbvex_upload_tokens", "pbvex_limits"] { write_sql("DELETE FROM $t", [])? }
+        let jobs = sql.exec("DELETE FROM pbvex_jobs WHERE status IN ('pending', 'running')", [])?
+        switch_crons(false)?
+        "Detached. Everybody is signed out. Removed $jobs waiting jobs and $admins administrators. Schedules are off\n"
+    } }?
+}
+
+@derive(sql.Row)
+priv struct OneId { id: str }
+
+/// A token is signed with a key of its account and a secret of the group. So new secrets end all tokens, and with
+/// the old account keys alone nobody can sign for the original.
+priv fn renew_secrets(mut g: Group) needs { std.sys.Random } fails { std.os.Errno } {
+    for name in ["authToken", "passwordResetToken", "emailChangeToken", "verificationToken"] {
+        g.options.set(name, g.option(name).with("secret", Json.str(random_hex(25)?)))
+    }
+    let sites = g.option("oauth2")
+    let list: Vec<Json> = []
+    for p in member_list(sites, "providers") { list.push(p.clone().with("clientSecret", Json.str(""))) }
+    g.options.set("oauth2", sites.with("enabled", .Bool(false)).with("providers", .Arr(list)))
+}

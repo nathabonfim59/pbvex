@@ -2,6 +2,16 @@
 
 All notable PBVex changes are recorded here. PBVex uses Semantic Versioning.
 
+## Unreleased
+
+### Added
+
+- `pbvex detach --dir COPY` makes a server of its own out of a copy of another one's data, for example a server for
+  tests from a backup. It ends all sessions and signed links, removes waiting jobs, administrators and the client secrets
+  for signing in through other sites, and turns schedules off. Without it, sessions of one server are
+  good on the other, and both run the same jobs.
+- `pbvex crons off` and `pbvex crons on` turn the schedules of an app off and on. The Jobs page of the dashboard does too.
+
 ## 2.0.0 - 2026-12-27
 
 The server is now written in Blood and does not contain PocketBase. Applications,

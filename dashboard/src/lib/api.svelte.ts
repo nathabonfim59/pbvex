@@ -180,7 +180,8 @@ export const api = {
   job: (id: string): Promise<Job> => send('GET', `/api/pbvex/jobs/${e(id)}`),
   cancelJob: (id: string) => send('POST', `/api/pbvex/jobs/${e(id)}/cancel`),
   retryJob: (id: string) => send('POST', `/api/pbvex/jobs/${e(id)}/retry`),
-  crons: (): Promise<{ crons: Cron[] }> => send('GET', `${ADMIN}/crons`),
+  crons: (): Promise<{ on: boolean; crons: Cron[] }> => send('GET', `${ADMIN}/crons`),
+  switchCrons: (on: boolean): Promise<{ on: boolean }> => send('POST', `${ADMIN}/crons/${on ? 'on' : 'off'}`),
   runCron: (name: string): Promise<{ jobId: string }> => send('POST', `${ADMIN}/crons/${e(name)}/run`),
 
   files: (q: { search?: string; type?: string; limit?: number; cursor?: string | null }): Promise<{ files: StoredFile[]; nextCursor: string | null; total: number; totalBytes: number }> => send('GET', `${ADMIN}/files${query(q)}`),

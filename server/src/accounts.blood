@@ -260,6 +260,12 @@ pub fn delete_admin(email: str) -> bool needs { sql.Db } fails { sql.Error } {
     sql.exec("DELETE FROM pbvex_accounts WHERE grp = ?1 AND email = ?2", [sql.text(ADMINS_ID), sql.text(email)])? > 0
 }
 
+/// Removes every administrator, and says how many there were.
+pub fn remove_admins() -> i64 needs { sql.Db } fails { sql.Error } {
+    write_sql("DELETE FROM pbvex_logins WHERE grp = ?1", [sql.text(ADMINS_ID)])?
+    sql.exec("DELETE FROM pbvex_accounts WHERE grp = ?1", [sql.text(ADMINS_ID)])?
+}
+
 // --- endpoints ---
 
 /// A request to an account endpoint.

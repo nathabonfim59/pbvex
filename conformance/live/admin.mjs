@@ -58,7 +58,7 @@ async function serve(flags = [], env = {}, copyOf = {}, database = '') {
 const user = async (s, email) => { const r = await s.ask('POST', '/api/collections/users/records', { email, password: 'password1234', passwordConfirm: 'password1234' }, s.root); return { id: r.json.id, token: (await s.signIn('users', email, 'password1234')).json.token }; };
 const withCron = (m) => { m.deploymentId = 'dep_cron'; m.cronJobs = [{ name: 'later', schedule: '0 0 30 2 *', functionName: nameOf('things.later'), args: { ms: 1, text: 'from cron' } }, { name: 'tidy', schedule: '0 3 * * *', functionName: nameOf('things.doomed'), args: {} }]; };
 
-const PATHS = [['GET', 'overview'], ['GET', 'deployments'], ['GET', 'deployments/x'], ['GET', 'tables'], ['POST', 'documents'], ['POST', 'documents/query'], ['POST', 'documents/delete'], ['GET', 'documents/x'], ['PATCH', 'documents/x'], ['GET', 'functions'], ['POST', 'functions/run'], ['GET', 'logs'], ['GET', 'runs'], ['GET', 'crons'], ['POST', 'crons/x/run'], ['GET', 'files'], ['POST', 'files/upload'], ['POST', 'files/x/link'], ['DELETE', 'files/x'], ['GET', 'groups'], ['PATCH', 'groups/users'], ['GET', 'accounts?group=users'], ['POST', 'accounts/users/x/sign-out'], ['GET', 'settings'], ['GET', 'nothing'], ['GET', '']];
+const PATHS = [['GET', 'overview'], ['GET', 'deployments'], ['GET', 'deployments/x'], ['GET', 'tables'], ['POST', 'documents'], ['POST', 'documents/query'], ['POST', 'documents/delete'], ['GET', 'documents/x'], ['PATCH', 'documents/x'], ['GET', 'functions'], ['POST', 'functions/run'], ['GET', 'logs'], ['GET', 'runs'], ['GET', 'crons'], ['POST', 'crons/off'], ['POST', 'crons/x/run'], ['GET', 'files'], ['POST', 'files/upload'], ['POST', 'files/x/link'], ['DELETE', 'files/x'], ['GET', 'groups'], ['PATCH', 'groups/users'], ['GET', 'accounts?group=users'], ['POST', 'accounts/users/x/sign-out'], ['GET', 'settings'], ['GET', 'nothing'], ['GET', '']];
 
 async function access() {
   const s = await serve(['--dev'], { PBVEX_DEV_DEPLOY_TOKEN: 'dev-deploy-token-for-tests-0123456789' });
@@ -80,7 +80,7 @@ async function documents() {
   const s = await serve();
   same('tables of nothing', (await s.admin('GET', 'tables')).json, { tables: [] });
   same('functions of nothing', (await s.admin('GET', 'functions')).json, { deploymentId: null, functions: [] });
-  same('crons of nothing', (await s.admin('GET', 'crons')).json, { crons: [] });
+  same('crons of nothing', (await s.admin('GET', 'crons')).json, { on: true, crons: [] });
   const none = await s.admin('POST', 'documents/query', { table: 'items' });
   same('query of nothing', [none.status, none.json.code, none.json.message], [404, 'not_found', 'No active deployment.']);
   await s.deploy();
@@ -172,6 +172,8 @@ async function functions() {
   // Jobs and schedules.
   const crons = (await s.admin('GET', 'crons')).json.crons;
   same('schedules', crons.map((c) => [c.name, c.schedule, c.function, c.args, c.nextRun === null ? null : c.nextRun.slice(10)]), [['later', '0 0 30 2 *', nameOf('things.later'), { ms: 1, text: 'from cron' }, null], ['tidy', '0 3 * * *', nameOf('things.doomed'), {}, 'T03:00:00.000Z']]);
+  same('schedules off', [(await s.admin('POST', 'crons/off')).json, (await s.admin('GET', 'crons')).json.on, (await s.admin('GET', 'crons')).json.crons.map((c) => c.nextRun)], [{ on: false }, false, [null, null]]);
+  same('schedules on', [(await s.admin('POST', 'crons/on')).json, (await s.admin('GET', 'crons')).json.on], [{ on: true }, true]);
   const started = await s.admin('POST', 'crons/later/run');
   const job = (await s.ask('GET', `/api/pbvex/jobs/${started.json.jobId}`, undefined, s.root)).json;
   same('a job says what it runs', [started.status, job.function, job.component, job.args], [200, nameOf('things.later'), '', { ms: 1, text: 'from cron' }]);
