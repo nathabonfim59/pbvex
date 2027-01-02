@@ -129,6 +129,13 @@ jobs:
               until psql -h 127.0.0.1 -U postgres -c 'SELECT 1' > /dev/null 2>&1; do sleep 1; done
               for i in $(seq 30); do createdb -h 127.0.0.1 -U postgres "access$i"; urls="${urls:-} postgres://postgres@127.0.0.1:5432/access$i?sslmode=disable"; done
               PBVEX_TEST_DATABASES="$urls" node conformance/live/access.mjs "$SERVER" conformance/app/artifact.json
+          - name: detach
+            run: |
+              docker run --detach --publish 127.0.0.1:5432:5432 --env POSTGRES_HOST_AUTH_METHOD=trust postgres:17
+              until psql -h 127.0.0.1 -U postgres -c 'SELECT 1' > /dev/null 2>&1; do sleep 1; done
+              node conformance/live/detach.mjs "$SERVER" & one=$!
+              node conformance/live/detach.mjs "$SERVER" 'postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable'
+              wait "$one"
           - name: services
             run: |
               sudo apt-get update -qq

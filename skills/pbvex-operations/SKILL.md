@@ -25,6 +25,7 @@ A deployment goes live completely or not at all. If it is refused, the one befor
 ## Backups and versions
 
 - `pbvex export FILE` writes everything into one file while the server runs, and `pbvex restore` fills an empty place from it: [Backups](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/backups.md). Never copy `pbvex.db` alone from a running server. The file has everybody's data and the signing keys.
+- For a second server with the same data, such as staging, run `pbvex detach --dir COPY` on the restored copy before it starts for the first time. Otherwise both accept each other's sessions and run the same jobs. Never run it on the original: it removes its administrators.
 - Before a new version of the server: make a backup, read `CHANGELOG.md`, then [replace the program](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/self-hosting.md#a-new-version-of-the-server).
 - From 0.7 and before, the data has to be [imported](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/upgrading.md#the-data) into a new directory. The new server doesn't open the old one.
 

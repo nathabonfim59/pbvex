@@ -1,0 +1,72 @@
+namespace pbvex
+
+priv fn make_tables() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    create_system_tables()?
+    create_deployment_tables()?
+    create_file_tables()?
+    create_job_table()?
+    create_account_tables()?
+}
+
+priv fn rows(table: str) -> i64 needs { sql.Db } fails { sql.Error } { sql.scalar<i64>("SELECT count(*) FROM $table", [])? }
+
+test "a detached copy shares nothing that signs, and runs nothing of the original" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        make_tables()?
+        let keys = load_keys()?
+        save_admin("root@example.com", "a long password", true)?
+        let users = find_group("users")? ?? return
+        let ann = Account { id: "ann000000000000", email: "ann@example.com", verified: 1, visible: 0, password: "hash", token_key: random_hex(25)?, data: "{}", created: "2027-01-01 00:00:00.000Z", updated: "2027-01-01 00:00:00.000Z" }
+        insert_account(users.id, ann)?
+        let secret = "the secret of the original"
+        users.options.set("oauth2", Json.object().with("enabled", .Bool(true)).with("providers", .Arr([Json.object().with("name", Json.str("google")).with("clientId", Json.str("id")).with("clientSecret", Json.str(secret))])))
+        save_group(users)?
+        let session = sign_token(users, ann, "auth", [], 0, true)
+        assert !(open_token(session, "auth")? is .None)
+        write_sql("INSERT INTO pbvex_url_keys (id, secret, created, expires) VALUES ('k', 's', 1, 2)", [])?
+        let waiting = add_job("d1", "h", "f", Json.object(), "root", 5)?
+        let over = add_job("d1", "h", "f", Json.object(), "root", 5)?
+        assert cancel_job(over, "")?
+        assert crons_on()?
+
+        let _ = detach()?
+        assert open_token(session, "auth")? is .None
+        let now = find_group("users")? ?? return
+        // What the copy signs, the original doesn't take: its secrets are others.
+        for name in ["authToken", "passwordResetToken", "emailChangeToken", "verificationToken"] {
+            assert (now.option(name).text("secret") ?? "") != (users.option(name).text("secret") ?? "")
+            assert (now.option(name).text("secret") ?? "").len() >= 16
+            assert now.option(name).num("duration") == users.option(name).num("duration")
+        }
+        assert !now.options.encode().contains(secret)
+        assert now.options.encode().contains("google")
+        assert !enabled(now.option("oauth2"))
+        // People stay, and can sign in again.
+        let same = find_account(users.id, ann.id)? ?? return
+        assert same.password == ann.password
+        assert !(open_token(sign_token(now, same, "auth", [], 0, true), "auth")? is .None)
+        assert find_by_email("pbc_3142635823", "root@example.com")? is .None
+        assert rows("pbvex_url_keys")? == 0
+        assert find_job(waiting)? is .None
+        assert !(find_job(over)? is .None)
+        assert !crons_on()?
+        // Ids in documents have to stay good.
+        assert load_keys()?.id == keys.id
+
+        // Again, and with a new administrator.
+        save_admin("new@example.com", "a long password", true)?
+        switch_crons(true)?
+        assert crons_on()?
+        let _ = detach()?
+        assert !crons_on()?
+    } }
+}
+
+test "an empty database isn't detached" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        make_tables()?
+        let refused = try { let _ = detach()?; false } catch { Invalid { .. } => true, _ => ? }
+        assert refused
+        assert crons_on()?
+    } }
+}

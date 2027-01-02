@@ -58,6 +58,8 @@ export default crons;
 
 If both a day and a weekday are given, both have to fit. What falls into a time when the server is off is left out.
 
+`pbvex crons off --dir DIR` turns all schedules off, also while the server runs, and `pbvex crons on` turns them on again. The Jobs page of the [dashboard](dashboard.md) has a button for it. Functions that were scheduled with `runAfter` and `runAt` run anyway.
+
 ## What to expect
 
 - **A job can run more than once.** One that fails, takes too long or is cut off by a restart is tried again, up to five times, with longer and longer waits. Write it so that a second time does no harm. An `ApplicationError` ends it at once.

@@ -23,6 +23,7 @@
   const id = $derived(q.get('id'));
   const go = (more: Record<string, string | undefined>) => goto(link('/jobs', { status, ...more }), { reset: false });
   const run = (name: string) => act(async () => { const { jobId } = await api.runCron(name); void jobs.reload(); await go({ id: jobId }); });
+  const turn = (on: boolean) => act(async () => { await api.switchCrons(on); await crons.reload(); });
 </script>
 
 <svelte:head><title>Jobs · PBVex</title></svelte:head>
@@ -30,14 +31,15 @@
 <div class="stack page">
   <h1>Jobs</h1>
   <section class="stack">
-    <h2>Schedules</h2>
+    <div class="spread"><h2>Schedules</h2>{#if crons.data?.on && crons.data.crons.length}<button onclick={() => turn(false)}>Turn off</button>{/if}</div>
+    {#if crons.data && !crons.data.on}<div class="spread" role="status"><span>Schedules are off, so none of them runs by itself.</span><button class="main" onclick={() => turn(true)}>Turn on</button></div>{/if}
     <Problem from={crons} what="schedules" />
     {#if crons.data?.crons.length}
       <div class="scroll"><table>
         <thead><tr><th>Name</th><th>When, in UTC</th><th>Function</th><th>Next</th><th></th></tr></thead>
         <tbody>
           {#each crons.data.crons as c (c.name)}
-            <tr><td><strong>{c.name}</strong></td><td class="mono">{c.schedule}</td><td><a href="#/functions/{encodeURIComponent(c.function)}">{title(c.function)}</a></td><td title={exact(c.nextRun)}>{when(c.nextRun) || 'never'}</td><td class="end"><button onclick={() => run(c.name)}>Run now</button></td></tr>
+            <tr><td><strong>{c.name}</strong></td><td class="mono">{c.schedule}</td><td><a href="#/functions/{encodeURIComponent(c.function)}">{title(c.function)}</a></td><td title={exact(c.nextRun)}>{when(c.nextRun) || (crons.data.on ? 'never' : 'off')}</td><td class="end"><button onclick={() => run(c.name)}>Run now</button></td></tr>
           {/each}
         </tbody>
       </table></div>

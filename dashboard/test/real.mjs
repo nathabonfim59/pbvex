@@ -114,7 +114,7 @@ part('functions, logs and jobs', {}, async ({ run }) => {
   await run(`await go('#/functions/${encodeURIComponent(nameOf('data', 'failing'))}'); await until(() => $('h1', 'failing')); await click('button', 'Run'); await sees('It failed'); await click('a', 'Log of this run'); await until(() => document.querySelectorAll('summary').length > 0); await click('summary');`);
   await run(`await go('#/logs?show=runs'); await until(() => document.querySelectorAll('tbody tr').length >= 2); await set('select[aria-label=Outcome]', 'failed'); await until(() => { const r = [...document.querySelectorAll('tbody td:nth-child(3)')]; return r.length && !r.some((x) => x.textContent.trim() === 'ok'); });`);
   // The schedule runs a function that puts another one an hour ahead.
-  await run(`await go('#/jobs'); await sees('tidy'); await click('button', 'Run now'); await until(() => $('dialog h2', 'Job ')); await sees('completed'); await click('dialog button', 'Close');`);
+  await run(`await go('#/jobs'); await sees('tidy'); await click('button', 'Turn off'); await sees('Schedules are off'); await click('button', 'Turn on'); await until(() => $('button', 'Turn off')); await click('button', 'Run now'); await until(() => $('dialog h2', 'Job ')); await sees('completed'); await click('dialog button', 'Close');`);
   await run(`await set('select[aria-label=Status]', 'pending'); await until(() => { const r = document.querySelectorAll('section:nth-of-type(2) tbody tr'); return r.length === 1 && r[0].textContent.includes('pending'); }); await click('section:nth-of-type(2) td a'); await click('dialog button', 'Cancel it'); await sees('canceled'); await click('dialog button', 'Run again'); await sees('It runs again now.');`);
 });
 
