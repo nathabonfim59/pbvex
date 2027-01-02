@@ -15,7 +15,7 @@ These skills describe version 2.0.0 and later.
 npx pbvex --version
 ```
 
-Up to 0.7.1 the server was built on PocketBase. Its hooks, collections, host migrations and Go packages are gone, so don't use advice, code or web pages about them. To move an app, read [Upgrading](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/upgrading.md). New versions have the npm tag `next` until they are proven: install `pbvex@next`, and all `@pbvex/…` packages in the same version.
+Up to 0.7.1 the server was built on PocketBase. Its hooks, collections, host migrations and Go packages are gone, so don't use advice, code or web pages about them. To move an app, read [Upgrading](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/upgrading.md). Install `pbvex` and all `@pbvex/…` packages in the same version: look at `npm view pbvex dist-tags` for what is there. The tag `next` only exists while a new version is being proven. A `pbvex` that is installed globally can be an old one, so call `npx pbvex` in the project.
 
 ## Where to look
 

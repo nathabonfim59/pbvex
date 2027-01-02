@@ -7,7 +7,7 @@ description: Make or use PBVex components, which are parts of an app with their 
 
 A component is a directory with functions, and optionally tables, arguments and secrets. `pbvex/app.ts` mounts it under a name. [Components](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/components.md) has a complete one.
 
-**It is also the only way to read a secret.** Other functions have no environment. For a single API key, make a small component whose one internal action calls the service.
+**It is also the only way to read a secret.** Other functions have no environment. Addresses belong into `args` and not into the code: a test can then replace them in `app.ts` and point the component at an imitation. For a single API key, make a small component whose one internal action calls the service.
 
 ```ts
 export const notify = defineComponent({
@@ -31,7 +31,7 @@ export default defineApp({
 
 ## Secrets
 
-`env` names a variable of the server. Its value never goes into the code, the arguments of a mount, or `pbvex.config.ts`. Set it where the server is started, on your machine before `npx pbvex dev`, and on a real server as in [Self-hosting](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/self-hosting.md). A call fails if it isn't set, and the log says which one. A new value needs a restart.
+`env` names a variable of the server. Its value never goes into the code, the arguments of a mount, or `pbvex.config.ts`. Set it where the server is started, on your machine before `npx pbvex dev`, and on a real server as in [Self-hosting](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/self-hosting.md). A call fails if it isn't set, and the log says which one. That holds for every function of the component, so put secrets that are set independently into components of their own. A new value needs a restart.
 
 ## Names are data
 

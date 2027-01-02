@@ -8,7 +8,7 @@ description: Store and serve files and images in a PBVex app. Covers upload link
 [Files](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/files.md) and [Images](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/images.md) have complete examples.
 
 1. A mutation checks who calls and returns `ctx.storage.generateUploadUrl()`. The link works once.
-2. The client sends the bytes there with `POST`, the type in `content-type` and the name in `x-upload-filename`, and gets a `storageId`.
+2. The client sends the bytes there with `POST`, the type in `content-type` and the name in `x-upload-filename`, and gets a `storageId`. In 2.0.0, browsers refuse the header `x-upload-filename` when the page has another address than `--appUrl`, also with `npm run dev`, because the server doesn't allow it for other origins. Then leave it out and keep the name in your document.
 3. Another mutation stores that id in a document.
 
 **An id proves nothing.** It doesn't say who uploaded the file or who may see it. Take the document that has the id, check the caller against that, and only then call `getUrl`, `getMetadata` or `delete`.

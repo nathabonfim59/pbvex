@@ -127,4 +127,4 @@ The repository has [skills](https://github.com/nathabonfim59/pbvex/tree/master/s
 npx skills add nathabonfim59/pbvex --skill '*'
 ```
 
-[`skills`](https://github.com/vercel-labs/skills) is a program of somebody else. It asks for which assistants you want them, and `npx skills update` gets newer ones. You can also copy the directories yourself. Those in the repository fit version 1.2.0 and later.
+[`skills`](https://github.com/vercel-labs/skills) is a program of somebody else. It asks for which assistants you want them, and `npx skills update` gets newer ones. You can also copy the directories yourself. Those in the repository fit version 2.0.0 and later.
