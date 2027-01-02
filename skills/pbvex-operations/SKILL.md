@@ -28,6 +28,18 @@ A deployment goes live completely or not at all. If it is refused, the one befor
 - Before a new version of the server: make a backup, read `CHANGELOG.md`, then [replace the program](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/self-hosting.md#a-new-version-of-the-server).
 - From 0.7 and before, the data has to be [imported](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/upgrading.md#the-data) into a new directory. The new server doesn't open the old one.
 
+## Running an internal function
+
+To fill in first data or to repair something, an administrator can call any function, also an internal one:
+
+```sh
+curl https://app.example.com/api/pbvex/admin/functions/run \
+  -H "Authorization: Bearer $PBVEX_TOKEN" -H 'content-type: application/json' \
+  -d '{"name":"…","args":{}}'
+```
+
+The name is `internal.rooms.seed._path` from `pbvex/_generated/api`, so do it in a small script that imports it. The answer can be `200` with `"ok": false`. Write such a function so that a second time does no harm.
+
 ## Which database
 
 SQLite needs nothing and is right for most apps. Postgres is for many writes or several servers, PGlite for development and tests, and Turso is an experiment. [Databases](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/databases.md) compares them and shows how to move. Give an address with a password in `PBVEX_DATABASE_URL`, not as an option.
@@ -44,7 +56,8 @@ One data directory belongs to one server. Several servers need Postgres or, as a
 | --- | --- |
 | Calls work, but nothing updates by itself | the proxy holds back the stream |
 | `429` for everybody when signing in | `--trustedProxies` is missing |
-| Links in emails or to files lead to `localhost` | `--appUrl` |
+| Links in emails or to files lead to `localhost`, or uploads fail in the browser | `--appUrl` |
+| Scheduled functions run late | 5 run at a time. Look for one that schedules many at once |
 | Emails don't arrive | the `PBVEX_SMTP_…` variables, and the log |
 | A function of a component fails after a restart | a variable for its secret isn't set |
 | `deploy` is refused because of a field | a [migration](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/schema.md#changes-that-dont) is missing |

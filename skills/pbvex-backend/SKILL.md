@@ -99,10 +99,23 @@ For a service that signs its requests, start from the tested code in [Webhooks](
 - Keep the secret in a component. Save with an `internalMutation`.
 - The same event can come twice. Keep its id, with an index, and leave out what is there.
 - If the time is signed, refuse old requests.
+- If the service sends a fixed token in a header instead of a signature, compare it inside the component: sign both texts with the token as the HMAC key and use `crypto.subtle.verify`.
+- For payments, let the stored status decide, not the event. Compare the id and the amount with what you stored, and let a second event of the same kind change nothing. Give the page a button that asks the service itself, for an event that comes late.
 
 ## Later, and on a calendar
 
 `ctx.scheduler.runAfter(5 * MINUTE_MS, internal.cleanup.clear, args)` and `runAt`, with `MINUTE_MS` and others from `pbvex/server`. Schedules are in `pbvex/crons.ts`, in UTC. **A job can run more than once**, so a second time must do no harm. It runs the code that was active when it was scheduled. See [Scheduling](https://github.com/nathabonfim59/pbvex/blob/master/site/docs/scheduling.md).
+
+## Long work, such as with a language model
+
+A function has 30 seconds, and the whole server runs 5 jobs at a time. So split the work:
+
+- One document per step, one scheduled `internalAction` per document, and an `internalMutation` that saves the answer. A live query then shows each part as soon as it is there, and counted steps are real progress.
+- `ctx.http.send` waits for its answer. `Promise.all` over several is not faster: only several jobs run side by side.
+- Don't schedule a hundred jobs at once, or everybody else waits behind them. Start 5, and let each one that ends start the next.
+- Catch errors in the action, count tries in the document, and schedule the next try yourself with a growing delay. Schedule one more job as a watchdog that ends what never finished.
+- An action has no npm packages, so take the text out of a PDF in the browser. Send it in parts: arguments may have 1 MiB.
+- Save a round number with the work, and check it before writing. A late answer must not change a new run.
 
 ## What functions can use
 
